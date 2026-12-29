@@ -1,0 +1,100 @@
+name: Build DPU Probe Image (Read-Only RAM Boot)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (prerelease, will never replace latest)"
+        required: true
+        default: "dpu-probe"
+      publish_release:
+        description: "Publish dpu-probe.img to GitHub Prerelease"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-dpu-probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install bare-metal toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm device-tree-compiler
+
+      - name: Build and verify dpu-probe.img
+        run: |
+          mkdir -p out
+          python3 scripts/build-dpu-probe.py --output out/dpu-probe.img
+          ls -lh out/dpu-probe.img out/dpu-probe.json
+          cat out/dpu-probe.json
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dpu-probe-${{ github.run_number }}
+          path: |
+            out/dpu-probe.img
+            out/dpu-probe.json
+
+      - name: Publish prerelease (preserving latest OTA release)
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          python3 - <<'PY' > out/release-notes.md
+          import json
+          from pathlib import Path
+
+          meta = json.loads(Path("out/dpu-probe.json").read_text(encoding="utf-8"))
+          lines = [
+              "## Xiaomi Pad 6 Pro (liuqin) DPU/DSI 物理刷新率只读探测镜像",
+              "",
+              "> **安全声明**：本镜像仅通过 `fastboot boot dpu-probe.img` 在内存中一次性运行，**不会写入或修改任何平板闪存分区与 macOS 数据**。拍完屏幕照片后长按电源键约 10 秒重启即可恢复原系统。",
+              "",
+              "### 镜像信息",
+              f"- 文件名：`dpu-probe.img`（Android Boot Image Header v4 + `Image.gz-dtb`）",
+              f"- 文件大小：{meta['size']:,} 字节（裸机 `{meta['probe_bin_bytes']}` B -> gzip `{meta['probe_gz_bytes']}` B + `liuqin.dtb` `{meta['dtb_bytes']}` B）",
+              f"- SHA-256：`{meta['sha256']}`",
+              f"- 源码提交：`{meta['commit']}`",
+              "",
+              "### 使用方法",
+              "1. 平板关机或重启后按住 **音量下键** 进入 Fastboot 模式，连接电脑。",
+              "2. 在电脑终端运行（注意是 **`boot`**，切勿使用 `flash`）：",
+              "   ```bash",
+              "   fastboot boot dpu-probe.img",
+              "   ```",
+              "3. 约 2 秒后平板屏幕将直接显示实测物理刷新率（Hz）与 DPU 8.1 / INTF / DSC / DSI / PHY 寄存器快照。",
+              "4. 用手机清晰拍摄整个屏幕画面后，长按电源键约 10 秒强制重启即可回到原有系统。",
+          ]
+          print("\n".join(lines))
+          PY
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" out/dpu-probe.img out/dpu-probe.json \
+              --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "DPU/DSI 物理刷新率只读探测镜像 ($TAG)" \
+              --notes-file out/release-notes.md \
+              --prerelease \
+              --latest=false
+          else
+            gh release create "$TAG" out/dpu-probe.img out/dpu-probe.json \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "DPU/DSI 物理刷新率只读探测镜像 ($TAG)" \
+              --notes-file out/release-notes.md \
+              --prerelease \
+              --latest=false
+          fi
+
+          LATEST_TAG=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          echo "Verified releases/latest remains: $LATEST_TAG"
+          test "$LATEST_TAG" != "$TAG"
