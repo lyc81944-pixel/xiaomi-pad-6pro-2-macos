@@ -182,7 +182,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            gcc-aarch64-linux-gnu clang lld llvm device-tree-compiler zstd dpkg python3-fonttools make
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross clang lld llvm device-tree-compiler zstd dpkg python3-fonttools make
 
       - name: Build installer.img and installer.json
         env:

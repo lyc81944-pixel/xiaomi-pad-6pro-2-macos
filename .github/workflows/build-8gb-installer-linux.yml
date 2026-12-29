@@ -95,7 +95,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang lld llvm nasm device-tree-compiler gcc-aarch64-linux-gnu \
+            clang lld llvm nasm device-tree-compiler gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
             zstd dpkg python3-fonttools make build-essential uuid-dev curl
 
       - name: Fetch EDK2 (mu_basecore) and compile 8GB SILICIUM_UEFI.fd from source
@@ -109,6 +109,7 @@ jobs:
           export CLANG_BIN="$TOOLCHAIN_DIR/"
           export UNIXNU_DEVICE="$PWD/device"
           export UNIXNU_UEFI="$PWD/uefi-sheng"
+          python3 "$UNIXNU_DEVICE/scripts/prepare-uefi-overlay.py"
           cd UniXNU
           ./unixnu defconfig liuqin_macos_defconfig -D "$UNIXNU_DEVICE" --os macos-27
           ./unixnu fetch edk2 -D "$UNIXNU_DEVICE" --os macos-27
