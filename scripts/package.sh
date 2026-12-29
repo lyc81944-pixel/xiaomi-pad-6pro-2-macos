@@ -16,7 +16,7 @@ Options:
   --page-size <16k|4k>    CPU page size (default: 16k = 16 KiB CPU + 4 KiB GPU hybrid).
   --gpu-backend <m2v|native>
                           Metal GPU backend (default/qualified for liuqin: m2v metal2vulkan/Turnip).
-  --ram <12gb>            UEFI RAM memory-map target (this tree carries the 12 GB static board map).
+  --ram <8gb>             UEFI RAM memory-map target (this tree carries the 8 GB static board map).
   --uefi <path>           Path to uefi-sheng checkout (forwarded to unixnu).
   --init-data             Create a new installation Data seed if none exists (forwarded).
   --dry-run               Print resolved paths, defconfig and command without building.
@@ -32,7 +32,7 @@ OS_RAW=""
 UNIXNU_ARG="${UNIXNU_ROOT:-}"
 PAGE_SIZE_RAW=""
 GPU_BACKEND="${UNIXNU_GPU_BACKEND:-m2v}"
-RAM_RAW="12gb"
+RAM_RAW="8gb"
 UEFI_ARG="${UNIXNU_UEFI:-}"
 INIT_DATA=0
 DRY_RUN=0
@@ -64,7 +64,7 @@ while [ $# -gt 0 ]; do
     --gpu-backend=*)
       GPU_BACKEND="${1#*=}"; shift ;;
     --ram)
-      [ $# -ge 2 ] || { echo "error: --ram requires 12gb" >&2; exit 2; }
+      [ $# -ge 2 ] || { echo "error: --ram requires 8gb" >&2; exit 2; }
       RAM_RAW="$2"; shift 2 ;;
     --ram=*)
       RAM_RAW="${1#*=}"; shift ;;
@@ -115,9 +115,9 @@ case "$GPU_BACKEND" in
 esac
 
 case "$RAM_RAW" in
-  12|12gb|12GB) RAM_LABEL="12gb" ;;
+  8|8gb|8GB) RAM_LABEL="8gb" ;;
   *)
-    echo "error: this tree has a 12 GB UEFI memory map; unsupported --ram '$RAM_RAW'" >&2
+    echo "error: this tree has an 8 GB UEFI memory map; unsupported --ram '$RAM_RAW'" >&2
     exit 2 ;;
 esac
 
@@ -147,7 +147,7 @@ esac
 export UNIXNU_PAGE_SIZE="$PAGE_SIZE_BYTES"
 export UNIXNU_GPU_BACKEND="$GPU_BACKEND"
 export UNIXNU_UNIQUE_CHIP_ID="${UNIXNU_UNIQUE_CHIP_ID:-00000001}"
-export LIUQIN_RAM_GB=12
+export LIUQIN_RAM_GB=8
 export UNIXNU_ROOT="$ROOT"
 # Apple's original kernel cache for the prelink step: the copy that the release step extracts from the IPSW.
 export UNIXNU_KERNELCACHE="${UNIXNU_KERNELCACHE:-$ROOT/out/ipsw/${OS_PROFILE##*-}/kernelcache.decompressed}"

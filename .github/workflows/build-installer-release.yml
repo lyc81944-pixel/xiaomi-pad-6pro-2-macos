@@ -1,0 +1,235 @@
+name: Build 8GB Installer & Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 版本号（必须为三段数字 X.Y.Z，例如 0.1.8，以便平板 OTA 识别）
+        type: string
+        required: true
+        default: "0.1.8"
+      changes:
+        description: 一两句话更新说明（会写入 installer.json 并展示在平板更新页）
+        type: string
+        required: false
+        default: "适配小米平板 6 Pro 8GB + 256GB（HyperOS 3 实机内存布局），更新 OTA 源"
+      publish_release:
+        description: 构建完成后自动发布到 GitHub Release
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: liuqin-8gb-installer-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-pack:
+    name: Build macOS pack (arm64 macOS)
+    runs-on: macos-26
+    timeout-minutes: 360
+    steps:
+      - name: Select Xcode and reclaim disk space
+        run: |
+          set -euo pipefail
+          echo "=== Disk before cleanup ==="
+          df -h
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found" >&2; exit 1; }
+          SELECTED_APP=$(dirname "$(dirname "$XCODE_DEV")")
+          echo "Selected Xcode: $SELECTED_APP"
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+
+          # 清理未选中的其它 Xcode 版本与大型闲置 SDK，为 macOS IPSW 解密与镜像构建腾出空间
+          for app in /Applications/Xcode*.app; do
+            [ -e "$app" ] || continue
+            if [ "$app" != "$SELECTED_APP" ] && [ ! -L "$app" ]; then
+              echo "Removing unused $app"
+              sudo rm -rf "$app" || true
+            fi
+          done
+          sudo rm -rf /Users/runner/Library/Android /Users/runner/.dotnet /usr/local/share/dotnet \
+            /Library/Developer/CoreSimulator/Volumes/* /Library/Developer/CoreSimulator/Images/* || true
+          echo "=== Disk after cleanup ==="
+          df -h
+
+      - name: Validate version format
+        env:
+          BUILD_VERSION: ${{ inputs.version }}
+        run: |
+          [[ "$BUILD_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo "error: version must be X.Y.Z (three dot-separated integers), got '$BUILD_VERSION'" >&2
+            exit 1
+          }
+
+      - name: Check out device repository
+        uses: actions/checkout@v4
+        with:
+          path: source
+          persist-credentials: false
+
+      - name: Step 1 - Install isolated build tools
+        run: |
+          bash source/scripts/build-mac.sh tools
+          df -h
+
+      - name: Step 2 - Fetch UniXNU and uefi-sheng sources
+        run: |
+          bash source/scripts/build-mac.sh sources
+          df -h
+
+      - name: Step 3 - Fetch and decrypt macOS 27.3 IPSW images
+        run: |
+          bash source/scripts/build-mac.sh images
+          df -h
+
+      - name: Step 4 - Build TurnipMetal graphics driver
+        run: |
+          bash source/scripts/build-mac.sh driver
+          df -h
+
+      - name: Step 5 - Prepare verified root policies and userdata layout
+        run: |
+          set -euo pipefail
+          PROJ="$PWD"
+          T="$PROJ/tools"
+          export PATH="$T/bin:$T/env/bin:$T/cargo/bin:$T/mtools/bin:$T/platform-tools:/usr/bin:/bin:/usr/sbin:/sbin"
+          export PYTHONDONTWRITEBYTECODE=1
+          export UNIXNU_DEVICE="$PROJ/source"
+          export UNIXNU_UEFI="$PROJ/uefi-sheng"
+          cd "$PROJ/source"
+          python3 scripts/prepare-macos-install.py --page-size 16k
+          python3 scripts/build-userdata-macos.py --page-size 16k
+          df -h
+
+      - name: Step 6 - Build installer pack (no Apple OS images included)
+        env:
+          BUILD_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          bash source/scripts/build-mac.sh pack "$BUILD_VERSION"
+          sudo chmod -R a+rX "pack/$BUILD_VERSION"
+          # 仅提取 Linux 端编译 TianoCompress 所需的 EDK2 源码子集
+          EDK2_DIR=$(echo UniXNU/out/feeds/mu_basecore-* | awk '{print $1}')
+          mkdir -p ci-edk2/MdePkg ci-edk2/BaseTools/Source
+          cp -R "$EDK2_DIR/MdePkg/Include" ci-edk2/MdePkg/Include
+          cp -R "$EDK2_DIR/BaseTools/Source/C" ci-edk2/BaseTools/Source/C
+          ls -lh "pack/$BUILD_VERSION"
+          du -sh "pack/$BUILD_VERSION" ci-edk2
+
+      - name: Upload pack and EDK2 subset for Linux packaging job
+        uses: actions/upload-artifact@v4
+        with:
+          name: liuqin-8gb-pack
+          path: |
+            pack/${{ inputs.version }}/**
+          retention-days: 1
+
+      - name: Upload EDK2 subset
+        uses: actions/upload-artifact@v4
+        with:
+          name: liuqin-edk2-subset
+          path: |
+            ci-edk2/**
+          retention-days: 1
+
+  build-installer-and-release:
+    name: Build installer.img & Publish Release (Linux)
+    needs: build-pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out device repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download pack artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: liuqin-8gb-pack
+          path: ci-pack
+
+      - name: Download EDK2 subset artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: liuqin-edk2-subset
+          path: ci-edk2
+
+      - name: Install Linux installer-builder dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu clang lld llvm device-tree-compiler zstd dpkg python3-fonttools make
+
+      - name: Build installer.img and installer.json
+        env:
+          BUILD_CHANGES: ${{ inputs.changes }}
+        run: |
+          set -euo pipefail
+          PACK_DIR=$(dirname "$(find ci-pack -name pack.json -print -quit)")
+          EDK2_DIR=$(dirname "$(dirname "$(find ci-edk2 -path '*/BaseTools/Source/C' -type d -print -quit)")")
+          echo "Using PACK_DIR=$PACK_DIR, EDK2_DIR=$EDK2_DIR"
+          python3 scripts/build-installer.py \
+            --pack "$PACK_DIR" \
+            --edk2 "$EDK2_DIR" \
+            --changes "$BUILD_CHANGES" \
+            installer.img
+          ls -lh installer.img installer.json
+          cat installer.json
+
+      - name: Upload installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-${{ inputs.version }}
+          path: |
+            installer.img
+            installer.json
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_VERSION: ${{ inputs.version }}
+          BUILD_CHANGES: ${{ inputs.changes }}
+        run: |
+          set -euo pipefail
+          SHA=$(python3 -c 'import json; print(json.load(open("installer.json"))["sha256"])')
+          NOTES=$(cat <<EOF
+          小米平板 6 Pro（\`liuqin\`）**8 GB 内存版（华星屏 / HyperOS 3）** 原生 macOS 27.3 安装与更新包。
+
+          ### 更新说明
+          - ${BUILD_CHANGES}
+
+          ### 校验信息
+          - \`installer.img\` SHA-256: \`${SHA}\`
+
+          ### 使用提示
+          - 仅适用于 **8 GB 内存 + 华星屏** 小米平板 6 Pro（12 GB 机型请使用上游仓库发布包）。
+          - 首次安装：平板进入 fastboot，电脑运行 \`fastboot boot installer.img\`，其余步骤在平板触屏完成。
+          - 后续更新：可直接在平板菜单栏 **MiPadTools** 或开机选择页点“安装与更新”在线升级。
+          EOF
+          )
+          if gh release view "$BUILD_VERSION" >/dev/null 2>&1; then
+            gh release upload "$BUILD_VERSION" installer.img installer.json --clobber
+            gh release edit "$BUILD_VERSION" --title "v$BUILD_VERSION (8GB)" --notes "$NOTES" --latest
+          else
+            gh release create "$BUILD_VERSION" installer.img installer.json \
+              --title "v$BUILD_VERSION (8GB)" \
+              --notes "$NOTES" \
+              --latest
+          fi

@@ -1,12 +1,14 @@
 <div align="center">
 
-# 小米平板 6 pro运行原生macOS
+# 小米平板 6 Pro（8 GB 维护版）运行原生 macOS
 
-小米平板 6 Pro（`liuqin`，骁龙 8+ Gen 1）直接运行 macOS 27，支持触屏、弹出式屏幕键盘和键盘保护套。
+小米平板 6 Pro（`liuqin`，骁龙 8+ Gen 1，**8 GB + 256 GB 华星屏**）直接运行 macOS 27，支持触屏、弹出式屏幕键盘和键盘保护套。
+
+本仓库基于上游 [fangjiejiee/xiaomi-pad-6pro-2-macos](https://github.com/fangjiejiee/xiaomi-pad-6pro-2-macos) 维护，针对 **8 GB 内存机型（HyperOS 3 实机 `/proc/iomem`）** 重写高位内存映射与保留区，并接入 GitHub Actions 云端自动构建与自定义 OTA 更新源。
 
 不是虚拟机、远程桌面或模拟器：macOS 的内核直接运行在平板上。
 
-![macOS](https://img.shields.io/badge/macOS-27.3_beta-lightgrey) ![设备](https://img.shields.io/badge/liuqin-12_GB_%2B_256_GB-orange) [![许可](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSE)
+![macOS](https://img.shields.io/badge/macOS-27.3_beta-lightgrey) ![设备](https://img.shields.io/badge/liuqin-8_GB_%2B_256_GB-orange) [![许可](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSE)
 
 [支持状态](#支持状态) · [安装](#安装) · [关于 Mac & Android 双系统](#关于-mac--android-双系统) · [关于更新](#关于更新) · [赞助](#赞助) · [更新历史](#更新历史) · [鸣谢](#鸣谢)
 
@@ -16,14 +18,14 @@
 
 ✅ 支持　🟡 部分支持　❌ 暂不支持
 
-以下都来自同一台平板（12 GB + 256 GB，华星屏），先从电脑临时启动过 35 次，再用安装包装好、自己开机；别的容量和屏幕没有试过。记录在 [reports/ram-starts.md](reports/ram-starts.md) 和 [reports/installer-runs.md](reports/installer-runs.md)。
+上游功能验证来自 12 GB + 256 GB 华星屏真机；本分支根据 **8 GB + 256 GB（HyperOS 3 `OS3.0.304.97.WMYCNXM`，华星屏 `m81_42_02_0b`）** 实机 `/proc/iomem` 适配高位内存与保留区（`0x800000000..0x980000000`），并保留原项目全部驱动与安装程序功能。
 
 ### 系统与性能
 
 | 状态 | 功能 | 说明 |
 | :---: | --- | --- |
 | ✅ | 系统 | macOS 27.3 测试版（26C5035r），开机自动登录到桌面；只能运行 arm64 应用 |
-| ✅ | 处理器与内存 | 八核全部启用；12 GB 机型可用 10.98 GiB |
+| ✅ | 处理器与内存 | 八核全部启用；8 GB 机型经实机内存映射仿真预计可用 ~6.98 GiB（含低位内存与加密 Swap） |
 | ✅ | 存储 | 装在内置存储里，文件和设置在重启后保留。安装程序会给 macOS 单独分一个区，安卓留多少自己选 |
 | ✅ | 状态栏 | MiPadTools：菜单栏显示处理器、内存、网速和整机功耗，点开是详细面板；随镜像自带，登录后自动打开 |
 | ✅ | 安装与开机 | 安装在平板上完成，装好以后不用电脑就能开机进 macOS。进桌面之前屏幕会黑一会儿 |

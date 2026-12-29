@@ -3,7 +3,7 @@
 ["board"]
 "name" = "liuqin"
 "soc" = "SM8475"
-"description" = "Xiaomi Pad 6 Pro (liuqin, SM8475, 12GB/256GB)"
+"description" = "Xiaomi Pad 6 Pro (liuqin, SM8475, 8GB/256GB)"
 "kit" = "sheng"
 "soc_source" = "sm8475"
 "os_profile" = "macos-27.3-26C5035r"
@@ -13,7 +13,7 @@
 "page_size" = 16384
 
 ["userdata"]
-# Measured on this 12 GB + 256 GB tablet on 2026-12-25 (read-only, sysfs):
+# Measured on 256 GB tablet (read-only, sysfs):
 #   logical_block_size = 4096; /dev/block/sda35 (userdata) start = 22,065,152 and size = 471,789,528 512-byte sectors
 #   = 241,556,238,336 bytes, first_lba = 0x2A1600, last_lba = 0x3ADF3FA.
 "first_lba" = 2758144
@@ -82,7 +82,7 @@
 "MEMORY_PROTECTION" = "TRUE"
 "SHIP_MODE" = "FALSE"
 "BUILDID_STRING" = "liuqin-macos27"
-"LIUQIN_RAM_GB" = "12"
+"LIUQIN_RAM_GB" = "8"
 "SHENG_BOOT_GUARD" = "0"
 
 ["payload"]
@@ -217,9 +217,9 @@
 
 ["payload"."adt"]
 "chip_id" = "6050"
-# 12 GB unit, in step with MemoryMapLib.c: DarwinBoot makes the whole high bank (0x800000000..0xA80000000) the kernel's window, and the
+# 8 GB unit, in step with MemoryMapLib.c: DarwinBoot makes the whole high bank (0x800000000..0x980000000) the kernel's window, and the
 # kernel adopts the free memory of the low bank through the outside table. Every page of it is tried before it is used. Boot argument
-# memory-outside=0 leaves the low bank alone, as it was up to start 25.
+# memory-outside=0 leaves the low bank alone.
 "owned_memory_size" = "0x180000000"
 "owned_memory_excluded_ranges" = 64
 "loader_inputs" = true

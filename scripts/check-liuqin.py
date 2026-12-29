@@ -94,15 +94,18 @@ def main():
     stack = re.search(r'PcdCPUCoresStackBase\|(0x[0-9a-fA-F]+)', dsc)
     if not stack or not any(n == 'UEFI Stack' and a == int(stack.group(1), 16) for n, a, _, _ in rows):
         errors.append('stack configuration does not match memory descriptor')
-    if not any(n == 'DRAM High Main' and a == 0x8E8000000 for n, a, s, _ in rows):
-        errors.append('12 GB high DRAM map descriptor missing')
-    if any(a + s > 0xA80000000 for _, a, s, _ in rows):
-        errors.append('memory descriptor exceeds the 12 GB high DRAM end 0xA80000000')
+    if not any(n == 'DRAM High Main' and a == 0x840000000 for n, a, s, _ in rows):
+        errors.append('8 GB high DRAM map descriptor missing')
+    if not any(n == 'HYP Reserved Top' and a == 0x979000000 and s == 0x00800000 and re.search(r'\bReserv\b', attrs)
+               for n, a, s, attrs in rows):
+        errors.append('8 GB HyperOS 3 top reserved region (0x979000000+0x800000) missing')
+    if any(a + s > 0x980000000 for _, a, s, _ in rows):
+        errors.append('memory descriptor exceeds the 8 GB high DRAM end 0x980000000')
 
     userdata = BOARD['userdata']
     capacity = (userdata['last_lba'] - userdata['first_lba'] + 1) * userdata.get('lba_bytes', 4096)
     if capacity != 241556238336:
-        errors.append(f'12 GB + 256 GB userdata capacity changed: {capacity}')
+        errors.append(f'8 GB + 256 GB userdata capacity changed: {capacity}')
     payload = BOARD['payload']
     if 'touch-fw=0' not in payload.get('kernel_args', []):
         errors.append('CSOT touch-fw=0 kernel argument missing')

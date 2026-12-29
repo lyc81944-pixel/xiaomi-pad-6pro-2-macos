@@ -1,8 +1,9 @@
 /** @file
-  Memory map of the Xiaomi Pad 6 Pro (liuqin, Qualcomm SM8475, 12GB variant).
+  Memory map of the Xiaomi Pad 6 Pro (liuqin, Qualcomm SM8475, 8GB variant).
 
   Low DDR reservations cross-checked against stock HyperOS uefiplat.cfg
-  (OS3.0.7.0.VMYCNXM, MaxMemoryRegions 74). With LIUQIN_VENDOR_HW=0 (no vendor
+  (OS3.0.7.0.VMYCNXM, MaxMemoryRegions 74) and 8GB HyperOS 3
+  (OS3.0.304.97.WMYCNXM) /proc/iomem. With LIUQIN_VENDOR_HW=0 (no vendor
   RamManagerDxe), high DRAM banks are declared directly so DarwinBoot can
   allocate its contiguous XNU kernel window.
 
@@ -55,18 +56,19 @@ gMemoryDescriptor[] = {
   {"Audio DMA",           0xF8000000,  0x00100000,  AddMem,    MEM_RES,      SYS_MEM_CAP,       Reserv,     WRITE_BACK_XN},
   {"DXE Heap",            0xF8100000,  0x07B00000,  AddMem,    SYS_MEM,      SYS_MEM_CAP,       Conv,       WRITE_BACK_XN},
 
-  // High DRAM Regions (12GB Xiaomi Pad 6 Pro full high bank 0x800000000..0xA80000000 = 10.00 GiB): the kernel's window is this whole
-  // bank, with what is reserved in it as an excluded range. Android's System RAM ends at 0x8398FFFFF here and begins again at
-  // 0x840000000, but for 30 MiB at 0x839F00000 that stay with the reserved part.
-  // The bootloader of HyperOS 3 (OS3.0.7.0.VMYCNXM) keeps 6 MiB more, 0x837500000..0x837B00000: it leaves them out of the memory node, and
-  // DarwinBoot cleans the cache over all of the window that is not reserved here, right before it enters the kernel.
+  // High DRAM Regions (8GB Xiaomi Pad 6 Pro full high bank 0x800000000..0x980000000 = 6.00 GiB): the kernel's window is this whole
+  // bank, with what is reserved in it as excluded ranges. Verified against 8GB HyperOS 3 (OS3.0.304.97.WMYCNXM) /proc/iomem:
+  //   0x800000000..0x8396FFFFF System RAM, 0x839700000..0x839CFFFFF hole, 0x839D00000..0x83BAFFFFF System RAM,
+  //   0x83BB00000..0x83FFFFFFF hole, 0x840000000..0x9790CEFFF System RAM, 0x9790CF000..0x9797FFFFF reserved,
+  //   0x979800000..0x97FFFFFFF System RAM.
+  // Also keeps 0x837400000..0x837C00000 (8 MiB) reserved for HyperOS 3 OS3.0.7.0 bootloader compatibility.
   {"DRAM High Low",       0x800000000, 0x37400000,  AddMem,    SYS_MEM,      SYS_MEM_CAP,       Conv,       WRITE_BACK_XN},
   {"HYP Reserved OS3",    0x837400000, 0x00800000,  AddMem,    SYS_MEM,      SYS_MEM_CAP,       Reserv,     WRITE_BACK_XN},
-  {"DRAM High Middle",    0x837C00000, 0x01C00000,  AddMem,    SYS_MEM,      SYS_MEM_CAP,       Conv,       WRITE_BACK_XN},
-  {"HYP Reserved",        0x839800000, 0x06800000,  AddMem,    SYS_MEM,      SYS_MEM_CAP,       Reserv,     WRITE_BACK_XN},
-  {"DRAM High Outside",   0x840000000, 0xA7E00000,  AddMem,    SYS_MEM,      SYS_MEM_CAP,       Conv,       WRITE_BACK_XN},
-  {"Window Split Guard",  0x8E7E00000, 0x00200000,  AddMem,    SYS_MEM,      SYS_MEM_CAP,       Reserv,     WRITE_BACK_XN},
-  {"DRAM High Main",      0x8E8000000, 0x198000000, AddMem,    SYS_MEM,      SYS_MEM_CAP,       Conv,       WRITE_BACK_XN},
+  {"DRAM High Middle",    0x837C00000, 0x01A00000,  AddMem,    SYS_MEM,      SYS_MEM_CAP,       Conv,       WRITE_BACK_XN},
+  {"HYP Reserved",        0x839600000, 0x06A00000,  AddMem,    SYS_MEM,      SYS_MEM_CAP,       Reserv,     WRITE_BACK_XN},
+  {"DRAM High Main",      0x840000000, 0x139000000, AddMem,    SYS_MEM,      SYS_MEM_CAP,       Conv,       WRITE_BACK_XN},
+  {"HYP Reserved Top",    0x979000000, 0x00800000,  AddMem,    SYS_MEM,      SYS_MEM_CAP,       Reserv,     WRITE_BACK_XN},
+  {"DRAM High Tail",      0x979800000, 0x006800000, AddMem,    SYS_MEM,      SYS_MEM_CAP,       Conv,       WRITE_BACK_XN},
 
   // Other Memory Regions
   {"IMEM Base",           0x14680000,  0x0002A000,  NoHob,     MMAP_IO,      INITIALIZED,       Conv,       NS_DEVICE},
