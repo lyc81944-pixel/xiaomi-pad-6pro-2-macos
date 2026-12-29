@@ -27,10 +27,6 @@ on:
 permissions:
   contents: write
 
-concurrency:
-  group: liuqin-8gb-linux-fast-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   build-8gb-linux:
     name: Build 8GB UEFI & installer.img (Ubuntu)
@@ -139,7 +135,7 @@ jobs:
           EDK2_DIR=$(ls -d "$PWD"/UniXNU/out/feeds/mu_basecore-* "$PWD"/UniXNU/out/feeds/edk2-* 2>/dev/null | head -n 1)
           [ -d "$EDK2_DIR" ] || { echo "EDK2 feed directory not found under UniXNU/out/feeds" >&2; ls -la UniXNU/out/feeds; exit 1; }
           echo "Using EDK2_DIR=$EDK2_DIR"
-          python3 device/scripts/repack-8gb-installer-linux.py \
+          /usr/bin/python3 device/scripts/repack-8gb-installer-linux.py \
             --upstream-installer "$PWD/upstream-installer.img" \
             --unixnu "$PWD/UniXNU" \
             --uefi "$PWD/uefi-sheng" \
@@ -170,29 +166,40 @@ jobs:
           BUILD_CHANGES: ${{ inputs.changes }}
         run: |
           set -euo pipefail
-          SHA=$(python3 -c 'import json; print(json.load(open("installer.json"))["sha256"])')
-          NOTES=$(cat <<EOF
-          小米平板 6 Pro（\`liuqin\`）**8 GB 内存版（华星屏 / HyperOS 3）** 原生 macOS 27.3 安装与更新包。
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          info = json.loads(Path("installer.json").read_text())
+          ver = os.environ["BUILD_VERSION"]
+          up = os.environ["UPSTREAM_TAG"]
+          changes = os.environ["BUILD_CHANGES"]
+          sha = info["sha256"]
+          size = info["size"]
+          notes = f"""小米平板 6 Pro（`liuqin`）**8 GB 内存版（华星屏 / HyperOS 3）** 原生 macOS 27.3 安装与更新包。
 
           ### 更新说明
-          - ${BUILD_CHANGES}
-          - UEFI 固件（\`MemoryMapLib.c\` 8 GB HyperOS 3 实机内存布局）与 8 GB 安装程序从源码编译，内核/驱动差分基于上游 \`${UPSTREAM_TAG}\`。
+          - {changes}
+          - UEFI 固件（`MemoryMapLib.c` 8 GB HyperOS 3 实机内存布局，精确排除 3 处保留区）与 8 GB 安装程序从源码编译，内核/驱动差分基于上游 `{up}`。
+          - 安装程序 OTA 更新源已指向本仓库。
 
           ### 校验信息
-          - \`installer.img\` SHA-256: \`${SHA}\`
+          - `installer.img` 大小：{size:,} 字节
+          - `installer.img` SHA-256：`{sha}`
 
           ### 使用提示
-          - 仅适用于 **8 GB 内存 + 华星屏** 小米平板 6 Pro（12 GB 机型请使用上游仓库发布包）。
-          - 首次安装：平板进入 fastboot，电脑运行 \`fastboot boot installer.img\`，其余步骤在平板触屏完成。
+          - **仅适用于 8 GB 内存 + 华星屏** 小米平板 6 Pro（12 GB 机型请使用上游仓库发布包）。
+          - 安装前请备份平板全部数据（安装会清空整机数据，并保留安卓双系统）。
+          - 首次安装：平板关机按住 **音量下 + 电源** 进 fastboot，电脑运行 `fastboot boot installer.img`，其余步骤在平板触屏完成。
           - 后续更新：可在开机选择页按电源键进“安装与更新”在线检查并更新本仓库新版本。
-          EOF
-          )
+          """
+          Path("release-notes.md").write_text("\n".join(line[10:] if line.startswith("          ") else line for line in notes.splitlines()) + "\n")
+          PY
           if gh release view "$BUILD_VERSION" >/dev/null 2>&1; then
             gh release upload "$BUILD_VERSION" installer.img installer.json --clobber
-            gh release edit "$BUILD_VERSION" --title "v$BUILD_VERSION (8GB)" --notes "$NOTES" --latest
+            gh release edit "$BUILD_VERSION" --title "v$BUILD_VERSION (8GB)" --notes-file release-notes.md --latest
           else
             gh release create "$BUILD_VERSION" installer.img installer.json \
               --title "v$BUILD_VERSION (8GB)" \
-              --notes "$NOTES" \
+              --notes-file release-notes.md \
               --latest
           fi

@@ -192,7 +192,7 @@ jobs:
           PACK_DIR=$(dirname "$(find ci-pack -name pack.json -print -quit)")
           EDK2_DIR=$(dirname "$(dirname "$(find ci-edk2 -path '*/BaseTools/Source/C' -type d -print -quit)")")
           echo "Using PACK_DIR=$PACK_DIR, EDK2_DIR=$EDK2_DIR"
-          python3 scripts/build-installer.py \
+          /usr/bin/python3 scripts/build-installer.py \
             --pack "$PACK_DIR" \
             --edk2 "$EDK2_DIR" \
             --changes "$BUILD_CHANGES" \
@@ -217,28 +217,35 @@ jobs:
           BUILD_CHANGES: ${{ inputs.changes }}
         run: |
           set -euo pipefail
-          SHA=$(python3 -c 'import json; print(json.load(open("installer.json"))["sha256"])')
-          NOTES=$(cat <<EOF
-          小米平板 6 Pro（\`liuqin\`）**8 GB 内存版（华星屏 / HyperOS 3）** 原生 macOS 27.3 安装与更新包。
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          info = json.loads(Path("installer.json").read_text())
+          changes = os.environ["BUILD_CHANGES"]
+          sha = info["sha256"]
+          size = info["size"]
+          notes = f"""小米平板 6 Pro（`liuqin`）**8 GB 内存版（华星屏 / HyperOS 3）** 原生 macOS 27.3 安装与更新包（全量源码构建）。
 
           ### 更新说明
-          - ${BUILD_CHANGES}
+          - {changes}
 
           ### 校验信息
-          - \`installer.img\` SHA-256: \`${SHA}\`
+          - `installer.img` 大小：{size:,} 字节
+          - `installer.img` SHA-256：`{sha}`
 
           ### 使用提示
-          - 仅适用于 **8 GB 内存 + 华星屏** 小米平板 6 Pro（12 GB 机型请使用上游仓库发布包）。
-          - 首次安装：平板进入 fastboot，电脑运行 \`fastboot boot installer.img\`，其余步骤在平板触屏完成。
+          - **仅适用于 8 GB 内存 + 华星屏** 小米平板 6 Pro（12 GB 机型请使用上游仓库发布包）。
+          - 首次安装：平板进入 fastboot，电脑运行 `fastboot boot installer.img`，其余步骤在平板触屏完成。
           - 后续更新：可直接在平板菜单栏 **MiPadTools** 或开机选择页点“安装与更新”在线升级。
-          EOF
-          )
+          """
+          Path("release-notes.md").write_text("\n".join(line[10:] if line.startswith("          ") else line for line in notes.splitlines()) + "\n")
+          PY
           if gh release view "$BUILD_VERSION" >/dev/null 2>&1; then
             gh release upload "$BUILD_VERSION" installer.img installer.json --clobber
-            gh release edit "$BUILD_VERSION" --title "v$BUILD_VERSION (8GB)" --notes "$NOTES" --latest
+            gh release edit "$BUILD_VERSION" --title "v$BUILD_VERSION (8GB)" --notes-file release-notes.md --latest
           else
             gh release create "$BUILD_VERSION" installer.img installer.json \
               --title "v$BUILD_VERSION (8GB)" \
-              --notes "$NOTES" \
+              --notes-file release-notes.md \
               --latest
           fi
