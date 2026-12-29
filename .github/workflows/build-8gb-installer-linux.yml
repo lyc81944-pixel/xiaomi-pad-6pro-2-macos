@@ -1,0 +1,197 @@
+name: Build 8GB Installer (Linux Fast)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 版本号（三段数字 X.Y.Z，例如 0.1.8，以便平板 OTA 识别）
+        type: string
+        required: true
+        default: "0.1.8"
+      upstream_tag:
+        description: 上游 fangjiejiee/xiaomi-pad-6pro-2-macos 的基准 Release 标签
+        type: string
+        required: true
+        default: "0.1.7"
+      changes:
+        description: 一两句话更新说明（会写入 installer.json 并展示在平板更新页）
+        type: string
+        required: false
+        default: "适配小米平板 6 Pro 8GB + 256GB（HyperOS 3 实机内存布局），更新 OTA 源"
+      publish_release:
+        description: 构建完成后自动发布到 GitHub Release
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: liuqin-8gb-linux-fast-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-8gb-linux:
+    name: Build 8GB UEFI & installer.img (Ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Validate version format
+        env:
+          BUILD_VERSION: ${{ inputs.version }}
+        run: |
+          [[ "$BUILD_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo "error: version must be X.Y.Z, got '$BUILD_VERSION'" >&2
+            exit 1
+          }
+
+      - name: Check out device repository
+        uses: actions/checkout@v4
+        with:
+          path: device
+          persist-credentials: false
+
+      - name: Check out UniXNU core (pinned 733ec93)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 733ec93c4b6e41e9b08eef71c7062a9f4758418f
+          path: UniXNU
+          submodules: false
+          persist-credentials: false
+
+      - name: Initialize UniXNU submodules and apply device patches
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          git submodule update --init --recursive --depth 1 --jobs 4
+          for p in ../device/patches/unixnu/*.patch; do
+            echo "Applying $(basename "$p")"
+            git apply "$p"
+          done
+          for p in ../device/patches/darwinboot/*.patch; do
+            echo "Applying darwinboot/$(basename "$p")"
+            git -C drivers/DarwinBoot apply "$PWD/$p"
+          done
+
+      - name: Check out uefi-sheng (pinned f8cd578)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: f8cd5789f33614fabee0901fbb512b050efbaa58
+          path: uefi-sheng
+          submodules: false
+          persist-credentials: false
+
+      - name: Initialize uefi-sheng submodules
+        working-directory: uefi-sheng
+        run: |
+          git submodule update --init --depth 1 -- \
+            Common/Mu Common/Mu_OEM_Sample Silicium-ACPI \
+            Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld llvm nasm device-tree-compiler gcc-aarch64-linux-gnu \
+            zstd dpkg python3-fonttools make build-essential uuid-dev curl
+
+      - name: Fetch EDK2 (mu_basecore) and compile 8GB SILICIUM_UEFI.fd from source
+        run: |
+          set -euo pipefail
+          TOOLCHAIN_DIR="$PWD/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy lld-link; do
+            ln -sf "$(command -v "$name")" "$TOOLCHAIN_DIR/$name"
+          done
+          export CLANG_BIN="$TOOLCHAIN_DIR/"
+          export UNIXNU_DEVICE="$PWD/device"
+          export UNIXNU_UEFI="$PWD/uefi-sheng"
+          cd UniXNU
+          ./unixnu defconfig liuqin_macos_defconfig -D "$UNIXNU_DEVICE" --os macos-27
+          ./unixnu fetch edk2 -D "$UNIXNU_DEVICE" --os macos-27
+          ./unixnu build firmware -D "$UNIXNU_DEVICE" --os macos-27 --uefi "$UNIXNU_UEFI"
+          ls -lh "$UNIXNU_UEFI/Build/liuqinPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd"
+          ls -lh "$UNIXNU_DEVICE/build/liuqin/liuqin.dtb"
+
+      - name: Download and verify upstream base installer.img
+        env:
+          UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          BASE="https://github.com/fangjiejiee/xiaomi-pad-6pro-2-macos/releases/download/${UPSTREAM_TAG}"
+          curl -fL --retry 3 -o upstream-installer.json "${BASE}/installer.json"
+          curl -fL --retry 3 -o upstream-installer.img "${BASE}/installer.img"
+          EXPECTED_SHA=$(python3 -c 'import json; print(json.load(open("upstream-installer.json"))["sha256"])')
+          ACTUAL_SHA=$(sha256sum upstream-installer.img | awk '{print $1}')
+          echo "Upstream ${UPSTREAM_TAG} SHA256: ${ACTUAL_SHA}"
+          [ "$EXPECTED_SHA" = "$ACTUAL_SHA" ] || { echo "Upstream SHA mismatch!" >&2; exit 1; }
+
+      - name: Repack 8GB installer.img and run verification
+        env:
+          BUILD_VERSION: ${{ inputs.version }}
+          BUILD_CHANGES: ${{ inputs.changes }}
+        run: |
+          set -euo pipefail
+          EDK2_DIR=$(ls -d "$PWD"/UniXNU/out/feeds/mu_basecore-* "$PWD"/UniXNU/out/feeds/edk2-* 2>/dev/null | head -n 1)
+          [ -d "$EDK2_DIR" ] || { echo "EDK2 feed directory not found under UniXNU/out/feeds" >&2; ls -la UniXNU/out/feeds; exit 1; }
+          echo "Using EDK2_DIR=$EDK2_DIR"
+          python3 device/scripts/repack-8gb-installer-linux.py \
+            --upstream-installer "$PWD/upstream-installer.img" \
+            --unixnu "$PWD/UniXNU" \
+            --uefi "$PWD/uefi-sheng" \
+            --fd "$PWD/uefi-sheng/Build/liuqinPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd" \
+            --dtb "$PWD/device/build/liuqin/liuqin.dtb" \
+            --edk2 "$EDK2_DIR" \
+            --version "$BUILD_VERSION" \
+            --changes "$BUILD_CHANGES" \
+            "$PWD/installer.img"
+          ls -lh installer.img installer.json
+          cat installer.json
+
+      - name: Upload installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-8gb-${{ inputs.version }}
+          path: |
+            installer.img
+            installer.json
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_VERSION: ${{ inputs.version }}
+          UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+          BUILD_CHANGES: ${{ inputs.changes }}
+        run: |
+          set -euo pipefail
+          SHA=$(python3 -c 'import json; print(json.load(open("installer.json"))["sha256"])')
+          NOTES=$(cat <<EOF
+          小米平板 6 Pro（\`liuqin\`）**8 GB 内存版（华星屏 / HyperOS 3）** 原生 macOS 27.3 安装与更新包。
+
+          ### 更新说明
+          - ${BUILD_CHANGES}
+          - UEFI 固件（\`MemoryMapLib.c\` 8 GB HyperOS 3 实机内存布局）与 8 GB 安装程序从源码编译，内核/驱动差分基于上游 \`${UPSTREAM_TAG}\`。
+
+          ### 校验信息
+          - \`installer.img\` SHA-256: \`${SHA}\`
+
+          ### 使用提示
+          - 仅适用于 **8 GB 内存 + 华星屏** 小米平板 6 Pro（12 GB 机型请使用上游仓库发布包）。
+          - 首次安装：平板进入 fastboot，电脑运行 \`fastboot boot installer.img\`，其余步骤在平板触屏完成。
+          - 后续更新：可在开机选择页按电源键进“安装与更新”在线检查并更新本仓库新版本。
+          EOF
+          )
+          if gh release view "$BUILD_VERSION" >/dev/null 2>&1; then
+            gh release upload "$BUILD_VERSION" installer.img installer.json --clobber
+            gh release edit "$BUILD_VERSION" --title "v$BUILD_VERSION (8GB)" --notes "$NOTES" --latest
+          else
+            gh release create "$BUILD_VERSION" installer.img installer.json \
+              --title "v$BUILD_VERSION (8GB)" \
+              --notes "$NOTES" \
+              --latest
+          fi
