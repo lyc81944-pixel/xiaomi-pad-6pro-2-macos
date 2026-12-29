@@ -148,7 +148,7 @@
   "wifi=1",
   "bluetooth=1",
   "board-clock=3",
-  "vsync=60",
+  "vsync=120",
   "vsync-fixed=1",
   "ca-triple-buffer=1",
   "ca-free-wakeup=1",

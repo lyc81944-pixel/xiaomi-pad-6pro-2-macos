@@ -2,6 +2,7 @@
 """The firmware's payload inside the macOS boot image: a FAT32 volume with the kernel, the device tree and the data seed, stored in chunks of
 1 MiB that are compressed one by one (UNXNFAT1, scripts/unixnu/ramdisk.py of UniXNU). Here the installer puts this tablet's own parts in."""
 import os
+import re
 import struct
 import subprocess
 import tempfile
@@ -12,6 +13,7 @@ from disk import need
 
 MAGIC, CHUNK = b'UNXNFAT1', 1 << 20
 SEED, TREE = 'EFI/UniXNU/Payloads/scratch-data.img', 'EFI/UniXNU/Payloads/kernel.macho.adt'
+CONFIG = 'EFI/UniXNU/unixnu.toml'
 TOOL = 'TianoCompress'
 
 
@@ -192,3 +194,39 @@ def with_number(tree, number):
     at, size = property_at(tree, 'random-seed')
     tree[at:at + size] = os.urandom(size)
     return bytes(tree)
+
+
+def with_kernel_args(config_bytes, overrides):
+    """安全替换 EFI/UniXNU/unixnu.toml 中所有 args = "..." 行的指定内核参数，并校验 1000 字节上限。"""
+    if not overrides:
+        return config_bytes
+    text = config_bytes.decode('utf-8')
+    replaced = 0
+
+    def patch_line(match):
+        nonlocal replaced
+        prefix, body, suffix = match.group(1), match.group(2), match.group(3)
+        tokens = body.split()
+        out = []
+        seen = set()
+        for token in tokens:
+            key = token.split('=', 1)[0]
+            if key in overrides:
+                if key not in seen:
+                    val = overrides[key]
+                    out.append(key if val is None else f'{key}={val}')
+                    seen.add(key)
+            else:
+                out.append(token)
+        for key, val in overrides.items():
+            if key not in seen:
+                out.append(key if val is None else f'{key}={val}')
+        line = ' '.join(out)
+        need(len(line.encode('ascii')) <= 1000, 'the kernel command line exceeds 1000 bytes')
+        replaced += 1
+        return f'{prefix}{line}{suffix}'
+
+    updated = re.sub(r'^(args\s*=\s*")([^"]*)(")$', patch_line, text, flags=re.MULTILINE)
+    need(replaced > 0, 'EFI/UniXNU/unixnu.toml has no args entry to update')
+    return updated.encode('utf-8')
+

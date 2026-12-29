@@ -110,8 +110,46 @@ def build_front_and_dtb(unixnu_dir: Path, uefi_dir: Path, fd_file: Path, dtb_fil
     return front, tail_dtb, board
 
 
-def verify_output(output_img: Path, expected_front_sha: str, expected_version: str) -> None:
-    """重新解包产物 installer.img，确认 8 GB 固件与 8 GB 安装程序已准确写入。"""
+def resolve_kernel_arg_overrides(board: dict, extra_args: list[str]) -> dict[str, str]:
+    """从 board.toml 提取刷新率启动参数（vsync / vsync-fixed）并与命令行 --set-kernel-arg 合并。"""
+    overrides: dict[str, str] = {}
+    for token in board.get('payload', {}).get('kernel_args', []):
+        if '=' in token:
+            k, v = token.split('=', 1)
+            if k in ('vsync', 'vsync-fixed'):
+                overrides[k] = v
+    for item in extra_args:
+        if '=' not in item:
+            raise SystemExit(f'--set-kernel-arg expects KEY=VALUE, got {item!r}')
+        k, v = item.split('=', 1)
+        overrides[k] = v
+    return overrides
+
+
+def apply_overrides_to_cmdline(cmdline: str, overrides: dict[str, str]) -> str:
+    """将 overrides 同步到 pack.json 的 kernel_args 展示字段并校验 1000 字节上限。"""
+    tokens = cmdline.split()
+    out, seen = [], set()
+    for token in tokens:
+        key = token.split('=', 1)[0]
+        if key in overrides:
+            if key not in seen:
+                out.append(f'{key}={overrides[key]}')
+                seen.add(key)
+        else:
+            out.append(token)
+    for key, val in overrides.items():
+        if key not in seen:
+            out.append(f'{key}={val}')
+    line = ' '.join(out)
+    if len(line.encode('ascii')) > 1000:
+        raise SystemExit(f'kernel_args length {len(line)} exceeds 1000 bytes')
+    return line
+
+
+def verify_output(output_img: Path, expected_front_sha: str, expected_version: str,
+                  expected_overrides: dict[str, str]) -> None:
+    """重新解包产物 installer.img，确认 8 GB 固件、8 GB 安装程序与内核参数覆盖项已准确写入。"""
     _, _, both, _, _ = start_image.boot_parts(output_img.read_bytes())
     with tempfile.TemporaryDirectory(prefix='verify-8gb-') as tmp:
         tmp_path = Path(tmp)
@@ -125,12 +163,19 @@ def verify_output(output_img: Path, expected_front_sha: str, expected_version: s
         actual_front_sha = sha256_file(pack_dir / 'front.bin')
         if actual_front_sha != expected_front_sha or info['files']['front.bin'] != expected_front_sha:
             raise SystemExit('front.bin SHA-256 verification failed in output installer.img')
+        if info.get('kernel_args_override', {}) != expected_overrides:
+            raise SystemExit(f'kernel_args_override mismatch: {info.get("kernel_args_override")} != {expected_overrides}')
         setup_py = (opt_dir / 'installer/tablet/setup.py').read_text()
         if 'only the 8 GB model is supported' not in setup_py:
             raise SystemExit('8 GB memory guard missing from installer/tablet/setup.py inside installer.img')
         if 'lyc81944-pixel/xiaomi-pad-6pro-2-macos' not in setup_py:
             raise SystemExit('custom OTA repository missing from installer/tablet/setup.py inside installer.img')
-        print(f'VERIFY PASS: version={info["version"]}, front.bin={actual_front_sha[:16]}..., 8GB setup.py & custom OTA verified')
+        bootimage_py = (opt_dir / 'installer/tablet/bootimage.py').read_text()
+        payload_py = (opt_dir / 'installer/tablet/payload.py').read_text()
+        if 'kernel_args_override' not in bootimage_py or 'with_kernel_args' not in payload_py:
+            raise SystemExit('kernel_args_override support missing from installer/tablet inside installer.img')
+        print(f'VERIFY PASS: version={info["version"]}, front.bin={actual_front_sha[:16]}..., '
+              f'overrides={expected_overrides}, 8GB setup.py & custom OTA verified')
 
 
 def main():
@@ -143,6 +188,8 @@ def main():
     parser.add_argument('--edk2', type=Path, required=True)
     parser.add_argument('--version', required=True)
     parser.add_argument('--changes', default='')
+    parser.add_argument('--set-kernel-arg', action='append', default=[],
+                        help='额外覆盖写入 unixnu.toml 的内核启动参数（KEY=VALUE，可多次指定）')
     parser.add_argument('--work', type=Path, default=REPO / 'build/repack-8gb')
     parser.add_argument('output', type=Path)
     args = parser.parse_args()
@@ -175,9 +222,14 @@ def main():
     for stale in ('linux.gz', 'installer.dtb', 'start.bin'):
         (pack_dir / stale).unlink(missing_ok=True)
 
+    overrides = resolve_kernel_arg_overrides(board, args.set_kernel_arg)
     info = json.loads((pack_dir / 'pack.json').read_text())
     info['version'] = args.version
     info['board'] = board['board'].get('description', info.get('board', ''))
+    if overrides:
+        info['kernel_args_override'] = overrides
+        if 'kernel_args' in info:
+            info['kernel_args'] = apply_overrides_to_cmdline(info['kernel_args'], overrides)
     info.pop('environment', None)
     info['files'] = {p.name: sha256_file(p) for p in sorted(pack_dir.iterdir()) if p.is_file() and p.name != 'pack.json'}
     (pack_dir / 'pack.json').write_text(json.dumps(info, indent=1, sort_keys=True) + '\n')
@@ -193,8 +245,9 @@ def main():
     ], check=True)
 
     # 5. 产物完整性自检
-    verify_output(args.output.resolve(), sha256_bytes(new_front), args.version)
+    verify_output(args.output.resolve(), sha256_bytes(new_front), args.version, overrides)
 
 
 if __name__ == '__main__':
     main()
+

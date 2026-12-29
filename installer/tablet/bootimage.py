@@ -111,6 +111,9 @@ def build(pack, volume, seed, number, android, installer, report=lambda done, to
     fat = payload.Fat(volume)
     fat.write(payload.SEED, seed)
     fat.write(payload.TREE, payload.with_number(fat.read(payload.TREE), number))
+    overrides = pack.info.get('kernel_args_override') or {}
+    if overrides:
+        fat.write(payload.CONFIG, payload.with_kernel_args(fat.read(payload.CONFIG), overrides))
     raw = payload.join(pack.file('front.bin'), payload.encode(fat.v, report))
     about = dict(version=pack.version, system=pack.info['name'], manifest=pack.system['manifest_sha256'])
     return start_image.make(pack.file('start.bin'), (raw, pack.file('tail.dtb'), pack.file('page.bin')), android, installer, about, level=6)
