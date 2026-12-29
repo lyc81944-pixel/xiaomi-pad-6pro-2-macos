@@ -148,8 +148,9 @@ def apply_overrides_to_cmdline(cmdline: str, overrides: dict[str, str]) -> str:
 
 
 def verify_output(output_img: Path, expected_front_sha: str, expected_version: str,
-                  expected_overrides: dict[str, str]) -> None:
-    """重新解包产物 installer.img，确认 8 GB 固件、8 GB 安装程序与内核参数覆盖项已准确写入。"""
+                  expected_overrides: dict[str, str], expected_payload_zst_sha: str | None = None,
+                  expected_payload_sha: str | None = None) -> None:
+    """重新解包产物 installer.img，确认 8 GB 固件、8 GB 安装程序、新内核差分与内核参数覆盖项已准确写入。"""
     _, _, both, _, _ = start_image.boot_parts(output_img.read_bytes())
     with tempfile.TemporaryDirectory(prefix='verify-8gb-') as tmp:
         tmp_path = Path(tmp)
@@ -163,6 +164,11 @@ def verify_output(output_img: Path, expected_front_sha: str, expected_version: s
         actual_front_sha = sha256_file(pack_dir / 'front.bin')
         if actual_front_sha != expected_front_sha or info['files']['front.bin'] != expected_front_sha:
             raise SystemExit('front.bin SHA-256 verification failed in output installer.img')
+        actual_payload_zst_sha = sha256_file(pack_dir / 'payload.zst')
+        if expected_payload_zst_sha and (actual_payload_zst_sha != expected_payload_zst_sha or info['files']['payload.zst'] != expected_payload_zst_sha):
+            raise SystemExit('payload.zst SHA-256 verification failed in output installer.img')
+        if expected_payload_sha and info.get('payload_sha256') != expected_payload_sha:
+            raise SystemExit(f'payload_sha256 mismatch: {info.get("payload_sha256")} != {expected_payload_sha}')
         if info.get('kernel_args_override', {}) != expected_overrides:
             raise SystemExit(f'kernel_args_override mismatch: {info.get("kernel_args_override")} != {expected_overrides}')
         setup_py = (opt_dir / 'installer/tablet/setup.py').read_text()
@@ -175,16 +181,22 @@ def verify_output(output_img: Path, expected_front_sha: str, expected_version: s
         if 'kernel_args_override' not in bootimage_py or 'with_kernel_args' not in payload_py:
             raise SystemExit('kernel_args_override support missing from installer/tablet inside installer.img')
         print(f'VERIFY PASS: version={info["version"]}, front.bin={actual_front_sha[:16]}..., '
-              f'overrides={expected_overrides}, 8GB setup.py & custom OTA verified')
+              f'payload.zst={actual_payload_zst_sha[:16]}..., overrides={expected_overrides}, '
+              f'8GB setup.py & custom OTA verified')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--upstream-installer', type=Path, required=True)
-    parser.add_argument('--unixnu', type=Path, required=True)
-    parser.add_argument('--uefi', type=Path, required=True)
-    parser.add_argument('--fd', type=Path, required=True)
-    parser.add_argument('--dtb', type=Path, required=True)
+    parser.add_argument('--unixnu', type=Path)
+    parser.add_argument('--uefi', type=Path)
+    parser.add_argument('--fd', type=Path)
+    parser.add_argument('--dtb', type=Path)
+    parser.add_argument('--front-bin', type=Path, help='可选：直接使用预先编译好的 8 GB front.bin')
+    parser.add_argument('--tail-dtb', type=Path, help='可选：直接使用预先编译好的 tail.dtb')
+    parser.add_argument('--payload-zst', type=Path, help='可选：替换为新编译内核生成的 payload.zst 差分包')
+    parser.add_argument('--payload-sha256', help='与 --payload-zst 对应的清零 SEED 后 payload 卷 SHA-256')
+    parser.add_argument('--kernel-args', help='可选：更新 pack.json 中记录的 kernel_args 字符串')
     parser.add_argument('--edk2', type=Path, required=True)
     parser.add_argument('--version', required=True)
     parser.add_argument('--changes', default='')
@@ -193,6 +205,9 @@ def main():
     parser.add_argument('--work', type=Path, default=REPO / 'build/repack-8gb')
     parser.add_argument('output', type=Path)
     args = parser.parse_args()
+
+    if bool(args.payload_zst) != bool(args.payload_sha256):
+        raise SystemExit('--payload-zst and --payload-sha256 must be supplied together')
 
     args.work.mkdir(parents=True, exist_ok=True)
     pack_dir = args.work / 'pack'
@@ -205,20 +220,40 @@ def main():
     if not (pack_dir / 'pack.json').is_file() or not (pack_dir / 'payload.zst').is_file():
         raise SystemExit('failed to extract pack/ from upstream installer.img')
 
-    # 2. 编译全新 8 GB BootShim + SILICIUM_UEFI.fd (front.bin) 与 tail.dtb
+    # 2. 获取全新 8 GB front.bin 与 tail.dtb（直接传入或现场使用 BootShim 拼接）
     old_front = (pack_dir / 'front.bin').read_bytes()
-    with tempfile.TemporaryDirectory(prefix='front-8gb-') as scratch:
-        new_front, new_dtb, board = build_front_and_dtb(
-            args.unixnu.resolve(), args.uefi.resolve(), args.fd.resolve(), args.dtb.resolve(), Path(scratch)
-        )
+    if args.front_bin and args.tail_dtb:
+        new_front = args.front_bin.read_bytes()
+        new_dtb = args.tail_dtb.read_bytes()
+        board = tomllib.loads((REPO / 'board.toml').read_text())
+        if new_front[56:60] != b'ARM\x64':
+            raise SystemExit('front.bin does not carry a valid ARM64 kernel header')
+        if new_dtb[:4] != b'\xd0\x0d\xfe\xed' or struct.unpack_from('>I', new_dtb, 4)[0] != len(new_dtb):
+            raise SystemExit('invalid tail.dtb')
+    else:
+        for req_name in ('unixnu', 'uefi', 'fd', 'dtb'):
+            if getattr(args, req_name) is None:
+                raise SystemExit(f'--{req_name} is required when --front-bin / --tail-dtb are not supplied')
+        with tempfile.TemporaryDirectory(prefix='front-8gb-') as scratch:
+            new_front, new_dtb, board = build_front_and_dtb(
+                args.unixnu.resolve(), args.uefi.resolve(), args.fd.resolve(), args.dtb.resolve(), Path(scratch)
+            )
     print(f'front.bin: upstream={len(old_front)} bytes ({sha256_bytes(old_front)[:16]}...) -> '
           f'new 8GB={len(new_front)} bytes ({sha256_bytes(new_front)[:16]}...)')
     if len(new_front) != len(old_front):
         raise SystemExit(f'unexpected front.bin size difference: {len(new_front)} != {len(old_front)}')
 
-    # 3. 写入新 8 GB 固件与 DTB，清理旧环境文件（将由 build-installer.py 重新生成）
+    # 3. 写入新 8 GB 固件、DTB 以及可选的新内核差分 payload.zst，清理旧环境文件
     (pack_dir / 'front.bin').write_bytes(new_front)
     (pack_dir / 'tail.dtb').write_bytes(new_dtb)
+    expected_payload_zst_sha = None
+    expected_payload_sha = None
+    if args.payload_zst:
+        shutil.copy2(args.payload_zst.resolve(), pack_dir / 'payload.zst')
+        expected_payload_zst_sha = sha256_file(pack_dir / 'payload.zst')
+        expected_payload_sha = args.payload_sha256.strip().lower()
+        print(f'payload.zst: replaced with {expected_payload_zst_sha[:16]}... '
+              f'(volume sha256={expected_payload_sha[:16]}...)')
     for stale in ('linux.gz', 'installer.dtb', 'start.bin'):
         (pack_dir / stale).unlink(missing_ok=True)
 
@@ -226,6 +261,10 @@ def main():
     info = json.loads((pack_dir / 'pack.json').read_text())
     info['version'] = args.version
     info['board'] = board['board'].get('description', info.get('board', ''))
+    if expected_payload_sha:
+        info['payload_sha256'] = expected_payload_sha
+    if args.kernel_args:
+        info['kernel_args'] = args.kernel_args
     if overrides:
         info['kernel_args_override'] = overrides
         if 'kernel_args' in info:
@@ -245,7 +284,8 @@ def main():
     ], check=True)
 
     # 5. 产物完整性自检
-    verify_output(args.output.resolve(), sha256_bytes(new_front), args.version, overrides)
+    verify_output(args.output.resolve(), sha256_bytes(new_front), args.version, overrides,
+                  expected_payload_zst_sha, expected_payload_sha)
 
 
 if __name__ == '__main__':

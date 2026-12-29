@@ -25,6 +25,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--page-size', choices=('16k', '4k'), default='16k',
                         help='target CPU page size (selects liuqin_macos[_4k]_defconfig)')
+    parser.add_argument('--use-shipped-policies', action='store_true',
+                        default=os.environ.get('UNIXNU_USE_SHIPPED_POLICIES') == '1',
+                        help='复用仓库自带的 scripts/policies 签名策略，不重新下载系统镜像重签')
     args = parser.parse_args()
 
     defconfig = 'liuqin_macos_4k_defconfig' if args.page_size == '4k' else 'liuqin_macos_defconfig'
@@ -73,6 +76,21 @@ def main():
         subprocess.run(['sudo', 'chown', str(os.getuid()), str(seed)], check=True)
 
     policies = ctx.work / 'policies'
+
+    if args.use_shipped_policies:
+        shipped = ctx.tree / 'scripts/policies' / ctx.board['board']['os_profile']
+        if not shipped.is_dir():
+            raise SystemExit(f'Shipped root policies directory not found: {shipped}')
+        policies.mkdir(parents=True, exist_ok=True)
+        for window in ctx.board['userdata']['windows']:
+            name = window['name']
+            src_dir = shipped / name
+            dst_dir = policies / name
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            for fname in ('manifest.header.bin', 'trusted-key.bin', 'verification.json'):
+                shutil.copy2(src_dir / fname, dst_dir / fname)
+        print(f'Reusing shipped root policies from {shipped}')
+        return
 
     # Re-running with already generated local policies and hash tables is a no-op.
     local_build = ctx.tree / 'build'

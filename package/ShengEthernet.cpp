@@ -639,6 +639,9 @@ bool ShengEthernet::start(IOService *provider)
         interface->setProperty("IOClassNameOverride", "IO80211P2PInterface");
         interface->setProperty("IO80211VirtualInterfaceRole", "AirLink");
     } else {
+        // 标记 en0 为内建主网口，满足 macOS App Store / FairPlay / Apple ID 校验
+        interface->setProperty("IOBuiltin", true);
+        interface->setProperty("IOPrimaryInterface", true);
         interface->setProperty("IO80211InterfaceRole", "Infrastructure");
     }
     // The daemons whose profiles allow the original Wi-Fi/P2P user clients and that open this one.

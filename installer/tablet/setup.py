@@ -295,11 +295,13 @@ class Installer:
             items.append(dict(id='online', kind='main', title='检查更新', text='联网看看有没有新版本，有就下载并更新。你的文件、软件和设置都保留。'))
         if present.android and (storage.macos or present.macos):
             items.append(dict(id='android', kind='danger', title='恢复安卓', text='删除 macOS 和它的全部文件，把空间都还给安卓。安卓也会像新的一样重新开始。'))
+        items.append(dict(id='proxy', title='设置 HTTP 代理', text=net.proxy() or '连 GitHub 慢时可填 主机:端口，如 192.168.1.10:7890'))
         items.append(dict(id='power', title='重新启动或关机', text='什么都不改。'))
         text = 'macOS 和安卓都在这台平板上。' if installed and present.android else 'macOS 已经装在这台平板上。' if installed else \
             '平板的存储会分成两份，安卓和 macOS 各用一份，每次开机都可以选进哪个。'
         choice = self.ui.choose('你想做什么？', text, items, note=f'安装程序 {pack.version if pack else present.about.get("version", "")}')
-        {'update': self.update, 'continue': self.go_on, 'install': self.install, 'online': self.newer, 'android': self.android, 'power': self.power}[choice]()
+        {'update': self.update, 'continue': self.go_on, 'install': self.install, 'online': self.newer,
+         'android': self.android, 'proxy': self.proxy, 'power': self.power}[choice]()
 
     def asked(self):
         """What wished() says, without the first page."""
@@ -359,7 +361,8 @@ class Installer:
                 continue
             items = [dict(id=str(number), title=one['name'], bars=one['bars'], text='需要密码' if one['secure'] else '') for number, one in enumerate(found)]
             choice = self.ui.choose('连接 Wi-Fi', error or ('点一个网络。' if items else '附近没有搜到网络。'),
-                                    [*items, dict(id='again', title='重新搜索'), dict(id='proxy', title='HTTP 代理（可选）', text=net.proxy())], small=True, back=True)
+                                    [dict(id='proxy', title='HTTP 代理（可选）', text=net.proxy() or '连 GitHub 慢时可先填写'),
+                                     *items, dict(id='again', title='重新搜索')], small=True, back=True)
             error = ''
             if choice == 'again':
                 continue
@@ -645,7 +648,18 @@ class Installer:
         if not newer:
             self.message('已经是最新版本', f'现在是 {have}。', back=True)
             return
-        self.ui.choose(f'有新版本 {version}', info.get('changes', ''), [dict(id='go', kind='main', title='下载并更新', text=f'下载 {size / 1e6:.0f} MB，接着更新。你的文件、软件和设置都保留。')], back=True)
+        while True:
+            action = self.ui.choose(
+                f'有新版本 {version}', info.get('changes', ''),
+                [dict(id='go', kind='main', title='下载并更新', text=f'下载 {size / 1e6:.0f} MB，接着更新。你的文件、软件和设置都保留。'),
+                 dict(id='proxy', title='设置 HTTP 代理', text=net.proxy() or '直连慢时可先填代理再下载')],
+                back=True,
+            )
+            if action == 'proxy':
+                self.proxy()
+                self.files, self.places = {}, {}
+                continue
+            break
         work = Work(self.ui, '正在下载新版本', ['下载安装程序'], [1], 0, self.stop, '断网会自动重试。')
         work.next()
         path = Path('/run/installer.img')

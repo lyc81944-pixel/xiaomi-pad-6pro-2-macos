@@ -66,11 +66,30 @@ job = {'Label': 'org.unixnu.wifi.supplicant',
        'RunAtLoad': True, 'KeepAlive': True, 'ThrottleInterval': 3, 'UserName': 'root', 'Umask': 0o77, 'ProcessType': 'Interactive'}
 (out / 'daemons/LaunchDaemons/org.unixnu.wifi.supplicant.plist').write_bytes(plistlib.dumps(job))
 # com.apple.prngseedd has the Secure Enclave mix new entropy into the generator. Here is none, its program ends at once, and launchd starts
-# it again and again (58 times in the first 25 minutes of start 18). yzddmr6/onepluspad-2pro-macos disables it too (image/disabled-jobs). launchd keeps that
-# on Data and reads it when it loads the job: from the second start on.
-quiet = {'Label': 'org.unixnu.disabled-jobs', 'ProgramArguments': ['/bin/launchctl', 'disable', 'system/com.apple.prngseedd'],
+# it again and again (58 times in the first 25 minutes of start 18). com.apple.mobileactivationd likewise has no Apple security chip and
+# otherwise stalls App Store / FairPlay certificate requests while launchd retries it every 10s. yzddmr6/onepluspad-2pro-macos disables both
+# (image/disabled-jobs). launchd keeps that on Data and reads it when it loads the job: from the second start on.
+quiet = {'Label': 'org.unixnu.disabled-jobs',
+         'ProgramArguments': ['/bin/sh', '-c',
+                              '/bin/launchctl disable system/com.apple.prngseedd; '
+                              '/bin/launchctl disable system/com.apple.mobileactivationd'],
          'RunAtLoad': True, 'UserName': 'root'}
 (out / 'daemons/LaunchDaemons/org.unixnu.disabled-jobs.plist').write_bytes(plistlib.dumps(quiet))
+# 开机同步 NVRAM 中的 MLB 与 ROM（与 IODeviceTree:/ mlb-serial-number 及 en0 MAC 地址一致），供 App Store / FairPlay 读取。
+nvram_script = (
+    'for _ in 1 2 3 4 5; do /sbin/ifconfig en0 2>/dev/null | /usr/bin/grep -q "ether " && break; /bin/sleep 1; done; '
+    'mlb=$(/usr/sbin/ioreg -rd1 -c IOPlatformExpertDevice -a 2>/dev/null | '
+    '/usr/bin/awk \'/<key>mlb-serial-number<\\/key>/{k=1;next} k&&/<data>/{d=1;sub(/.*<data>/,"")} '
+    'd{if(/<\\/data>/){sub(/<\\/data>.*/,"");print;exit}print}\' | '
+    '/usr/bin/base64 -D 2>/dev/null | /usr/bin/tr -cd "0-9A-Za-z"); '
+    '[ ${#mlb} -ge 10 ] && /usr/sbin/nvram "4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14:MLB=$mlb" >/dev/null 2>&1 || true; '
+    'mac=$(/sbin/ifconfig en0 2>/dev/null | /usr/bin/awk \'/ether /{print $2; exit}\'); '
+    'rom="%$(printf "%s" "$mac" | /usr/bin/tr ":" "%")"; '
+    '[ ${#rom} -eq 18 ] && /usr/sbin/nvram "4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14:ROM=$rom" >/dev/null 2>&1 || true'
+)
+nvram_job = {'Label': 'org.unixnu.nvram-identity', 'ProgramArguments': ['/bin/sh', '-c', nvram_script],
+             'RunAtLoad': True, 'UserName': 'root'}
+(out / 'daemons/LaunchDaemons/org.unixnu.nvram-identity.plist').write_bytes(plistlib.dumps(nvram_job))
 # With pairing codes on, macOS 27 lists a device of the same Apple Account in AirDrop only through Apple's registration of devices. Off,
 # unless the owner has set it: from yzddmr6/onepluspad-2pro-macos (image/project-links.sh).
 codes = '/Library/Preferences/com.apple.Sharing PINPairingAirDrop'
