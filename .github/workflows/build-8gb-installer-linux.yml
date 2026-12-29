@@ -132,7 +132,7 @@ jobs:
           BUILD_CHANGES: ${{ inputs.changes }}
         run: |
           set -euo pipefail
-          EDK2_DIR=$(ls -d "$PWD"/UniXNU/out/feeds/mu_basecore-* "$PWD"/UniXNU/out/feeds/edk2-* 2>/dev/null | head -n 1)
+          EDK2_DIR=$(find "$PWD/UniXNU/out/feeds" -maxdepth 1 -type d \( -name 'mu_basecore-*' -o -name 'edk2-*' \) | head -n 1)
           [ -d "$EDK2_DIR" ] || { echo "EDK2 feed directory not found under UniXNU/out/feeds" >&2; ls -la UniXNU/out/feeds; exit 1; }
           echo "Using EDK2_DIR=$EDK2_DIR"
           /usr/bin/python3 device/scripts/repack-8gb-installer-linux.py \
