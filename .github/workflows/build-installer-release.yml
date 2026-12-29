@@ -18,6 +18,15 @@ on:
         type: boolean
         required: false
         default: true
+      macos_runner:
+        description: macOS 构建机器镜像（macos-26 拥堵时优先选 macos-15，均预装 Xcode 26）
+        type: choice
+        options:
+          - macos-15
+          - macos-26
+          - macos-latest
+        required: false
+        default: "macos-15"
 
 permissions:
   contents: write
@@ -29,7 +38,7 @@ concurrency:
 jobs:
   build-pack:
     name: Build macOS pack (arm64 macOS)
-    runs-on: macos-26
+    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
     timeout-minutes: 360
     steps:
       - name: Select Xcode and reclaim disk space
