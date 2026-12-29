@@ -240,11 +240,13 @@ jobs:
           """
           Path("release-notes.md").write_text("\n".join(line[10:] if line.startswith("          ") else line for line in notes.splitlines()) + "\n")
           PY
-          if gh release view "$BUILD_VERSION" >/dev/null 2>&1; then
-            gh release upload "$BUILD_VERSION" installer.img installer.json --clobber
-            gh release edit "$BUILD_VERSION" --title "v$BUILD_VERSION (8GB)" --notes-file release-notes.md --latest
+          if gh release view "$BUILD_VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$BUILD_VERSION" installer.img installer.json --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$BUILD_VERSION" --repo "$GITHUB_REPOSITORY" --title "v$BUILD_VERSION (8GB)" --notes-file release-notes.md --latest
           else
             gh release create "$BUILD_VERSION" installer.img installer.json \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
               --title "v$BUILD_VERSION (8GB)" \
               --notes-file release-notes.md \
               --latest
