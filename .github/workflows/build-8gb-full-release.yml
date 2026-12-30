@@ -435,9 +435,6 @@ jobs:
         run: |
           set -euo pipefail
           cd UniXNU
-          for p in ../device/patches/unixnu/*.patch; do
-            git apply "$p"
-          done
           ./unixnu defconfig liuqin_macos_defconfig -D "$PWD/../device" --os macos-27
           ./unixnu fetch edk2 -D "$PWD/../device" --os macos-27
 
