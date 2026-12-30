@@ -133,36 +133,118 @@ jobs:
           export UNIXNU_UEFI="$PWD/uefi-sheng"
           python3 "$UNIXNU_DEVICE/scripts/prepare-uefi-overlay.py"
 
-      - uses: actions/setup-python@v5
+      - name: Cache prebuilt host toolchain
+        id: cache-tools
+        uses: actions/cache@v4
         with:
-          python-version: "3.13"
+          path: |
+            host-tools/bin
+            host-tools/env
+            host-tools/uefi-llvm
+            host-tools/uefi-toolchain
+            host-tools/mtools
+            host-tools/cargo
+            host-tools/rustup
+          key: host-tools-v1-${{ runner.os }}-${{ runner.arch }}-clang23.1.7-rust1.98.0
 
-      - name: Install host build tools
+      - name: Install prebuilt host build tools (micromamba + conda-forge)
         run: |
           set -euo pipefail
-          brew install openssl@3 llvm lld mtools dtc nasm glslang shaderc spirv-tools \
-            blacktop/tap/ipsw unifdef zstd cmake ninja pkgconf rustup bison
-          LLVM_PREFIX=$(brew --prefix llvm)
-          LLD_PREFIX=$(brew --prefix lld)
-          BISON_PREFIX=$(brew --prefix bison)
-          TOOLCHAIN_DIR="$PWD/uefi-toolchain"
-          mkdir -p "$TOOLCHAIN_DIR"
-          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
-            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
-          done
-          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          T="$PWD/host-tools"
+          D="$T/downloads"
+          mkdir -p "$T/bin" "$D"
+          ARCH="$(uname -m)"
+          if [ "$ARCH" = "arm64" ]; then
+            MM_PLAT="osx-arm64"
+            RUST_HOST="aarch64-apple-darwin"
+            IPSW_ARCH="arm64"
+          else
+            MM_PLAT="osx-64"
+            RUST_HOST="x86_64-apple-darwin"
+            IPSW_ARCH="x86_64"
+          fi
+          export MAMBA_ROOT_PREFIX="$T/mamba"
+          export CONDA_PKGS_DIRS="$T/mamba/pkgs"
+          export RUSTUP_HOME="$T/rustup"
+          export CARGO_HOME="$T/cargo"
+
+          if [ ! -x "$T/env/bin/python3" ] || [ ! -x "$T/uefi-llvm/bin/clang-23" ]; then
+            if [ ! -x "$T/bin/micromamba" ]; then
+              curl -fsSL --retry 3 "https://micro.mamba.pm/api/micromamba/${MM_PLAT}/latest" -o "$D/mm.tar.bz2"
+              tar -xjf "$D/mm.tar.bz2" -C "$T" bin/micromamba
+            fi
+            create_env() {
+              "$T/bin/micromamba" create -y -q --no-rc --no-env -p "$1" -c conda-forge --override-channels "${@:2}"
+            }
+            [ -x "$T/env/bin/python3" ] || create_env "$T/env" \
+              "openssl=3.5" llvm-tools llvmdev lld dtc nasm glslang shaderc spirv-tools \
+              unifdef zstd cmake ninja pkgconf bison m4 "python=3.13"
+            [ -x "$T/uefi-llvm/bin/clang-23" ] || create_env "$T/uefi-llvm" \
+              "clang-23=23.1.7" "lld=23.1.7" "llvm-tools=23.1.7"
+            mkdir -p "$T/uefi-toolchain"
+            ln -sf "$T/uefi-llvm/bin/clang-23" "$T/uefi-toolchain/clang"
+            for name in llvm-lib llvm-rc llvm-nm llvm-objcopy lld-link; do
+              ln -sf "$T/uefi-llvm/bin/$name" "$T/uefi-toolchain/$name"
+            done
+            rm -rf "$T/mamba"
+          fi
+
+          if [ ! -x "$T/cargo/bin/rustup" ]; then
+            RUST_URL="https://static.rust-lang.org/rustup/dist/${RUST_HOST}/rustup-init"
+            curl -fsSL --retry 3 "$RUST_URL" -o "$D/rustup-init"
+            curl -fsSL --retry 3 "${RUST_URL}.sha256" -o "$D/rustup-init.sha256"
+            [ "$(shasum -a 256 "$D/rustup-init" | cut -d' ' -f1)" = "$(cut -d' ' -f1 "$D/rustup-init.sha256")" ]
+            chmod +x "$D/rustup-init"
+            "$D/rustup-init" -y --no-modify-path --profile minimal --default-toolchain none
+          fi
+          "$T/cargo/bin/rustup" toolchain install 1.98.0 --profile minimal --component rust-src --no-self-update
+          "$T/cargo/bin/rustup" target add --toolchain 1.98.0 aarch64-apple-darwin || true
+
+          if [ ! -x "$T/bin/ipsw" ]; then
+            IPSW_VER=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/blacktop/ipsw/releases/latest | sed 's#.*/v##')
+            IPSW_TAR="ipsw_${IPSW_VER}_macOS_${IPSW_ARCH}.tar.gz"
+            curl -fsSL --retry 3 "https://github.com/blacktop/ipsw/releases/download/v${IPSW_VER}/${IPSW_TAR}" -o "$D/${IPSW_TAR}"
+            curl -fsSL --retry 3 "https://github.com/blacktop/ipsw/releases/download/v${IPSW_VER}/checksums.txt" -o "$D/ipsw-checksums.txt"
+            (cd "$D" && grep " ${IPSW_TAR}\$" ipsw-checksums.txt | shasum -a 256 -c -)
+            tar -xzf "$D/${IPSW_TAR}" -C "$T/bin" ipsw
+          fi
+
+          if [ ! -x "$T/mtools/bin/mcopy" ]; then
+            curl -fsSL --retry 3 https://ftp.gnu.org/gnu/mtools/mtools-4.0.49.tar.gz -o "$D/mtools.tar.gz"
+            tar -xzf "$D/mtools.tar.gz" -C "$D"
+            (
+              cd "$D/mtools-4.0.49"
+              ./configure --prefix="$T/mtools" --disable-floppyd >/dev/null
+              make -j4 >/dev/null
+              make install >/dev/null
+            )
+          fi
+          rm -rf "$D"
+
+          # 提供与 scripts/build-mac.sh 一致的 brew stand-in，让 UniXNU 子脚本通过 brew --prefix 定位 conda-forge 工具目录
+          printf '#!/bin/sh\n[ "$1" = --prefix ] && exec echo "%s"\necho "brew stand-in: unsupported: $*" >&2; exit 1\n' "$T/env" > "$T/bin/brew"
+          chmod +x "$T/bin/brew"
+
           {
-            echo "CLANG_BIN=$TOOLCHAIN_DIR/"
+            echo "CLANG_BIN=$T/uefi-toolchain/"
+            echo "RUSTUP_HOME=$T/rustup"
+            echo "CARGO_HOME=$T/cargo"
             echo "UNIXNU_DEVICE=$PWD/device"
             echo "UNIXNU_UEFI=$PWD/uefi-sheng"
             echo "UNIXNU_ROOT=$PWD/UniXNU"
           } >> "$GITHUB_ENV"
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          echo "$BISON_PREFIX/bin" >> "$GITHUB_PATH"
-          echo "$LLVM_PREFIX/bin" >> "$GITHUB_PATH"
-          rustup toolchain install 1.98.0 --profile minimal --component rust-src
-          rustup target add --toolchain 1.98.0 aarch64-apple-darwin || true
-          rustup run 1.98.0 rustc --version
+          {
+            echo "$T/bin"
+            echo "$T/env/bin"
+            echo "$T/cargo/bin"
+            echo "$T/mtools/bin"
+          } >> "$GITHUB_PATH"
+
+          export PATH="$T/bin:$T/env/bin:$T/cargo/bin:$T/mtools/bin:$PATH"
+          for tool in python3 cmake ninja llvm-objcopy dtc nasm glslangValidator bison mcopy ipsw rustup unifdef openssl zstd; do
+            command -v "$tool" >/dev/null || { echo "missing tool: $tool" >&2; exit 1; }
+          done
+          echo "Host toolchain ready (arch=$ARCH): $(python3 --version), $(rustup run 1.98.0 rustc --version)"
 
       - name: Extract seed.dbr from upstream base installer.img
         env:
