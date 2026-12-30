@@ -53,7 +53,7 @@ jobs:
     name: Build 8GB Kernel & Payload Delta (${{ inputs.macos_runner || 'macos-26-intel' }})
     if: ${{ inputs.reuse_delta_run_id == '' }}
     runs-on: ${{ inputs.macos_runner || 'macos-26-intel' }}
-    timeout-minutes: 180
+    timeout-minutes: 360
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
       HOMEBREW_NO_INSTALL_CLEANUP: 1
@@ -280,9 +280,9 @@ jobs:
           PY
           rm -f upstream-installer.img upstream-installer.json
 
-      - name: Cache TurnipMetal driver bundle
+      - name: Restore TurnipMetal driver bundle cache
         id: cache-turnip
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: turnip-out/TurnipMetal.bundle
           key: turnip-metal-v1-${{ hashFiles('device/userland/metal/**', 'device/scripts/build-turnip-metal.py') }}
@@ -291,13 +291,21 @@ jobs:
         if: steps.cache-turnip.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
+          NCPU="$(sysctl -n hw.ncpu || echo 4)"
           mkdir -p turnip-work turnip-out
           python3 -m venv turnip-work/venv
           turnip-work/venv/bin/pip install -q meson mako pyyaml packaging ply
-          PATH="$PWD/turnip-work/venv/bin:$PATH" python3 device/scripts/build-turnip-metal.py "$PWD/turnip-work/build" --jobs 4
+          PATH="$PWD/turnip-work/venv/bin:$PATH" python3 device/scripts/build-turnip-metal.py "$PWD/turnip-work/build" --jobs "$NCPU"
           cp -R turnip-work/build/TurnipMetal.bundle turnip-out/TurnipMetal.bundle
           codesign --verify --strict turnip-out/TurnipMetal.bundle
           rm -rf turnip-work
+
+      - name: Save TurnipMetal driver bundle cache immediately
+        if: steps.cache-turnip.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: turnip-out/TurnipMetal.bundle
+          key: turnip-metal-v1-${{ hashFiles('device/userland/metal/**', 'device/scripts/build-turnip-metal.py') }}
 
       - name: Build MiPadTools status app
         run: |
@@ -315,7 +323,7 @@ jobs:
           export LIUQIN_TURNIP_METAL="$PWD/turnip-out/TurnipMetal.bundle"
           export LIUQIN_STATUS_APP="$PWD/status-app/build/MiPadTools.app"
           export LIUQIN_VERSION="$BUILD_VERSION"
-          export JOBS=4
+          export JOBS="$(sysctl -n hw.ncpu || echo 4)"
           cd device
           chmod +x scripts/package.sh
           bash scripts/package.sh --os macos --page-size 16k --gpu-backend m2v \
