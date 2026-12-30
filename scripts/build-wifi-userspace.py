@@ -65,16 +65,99 @@ job = {'Label': 'org.unixnu.wifi.supplicant',
                             '-c/private/var/ngpu/etc/wifi/wpa_supplicant.conf', '-q', '-s'],
        'RunAtLoad': True, 'KeepAlive': True, 'ThrottleInterval': 3, 'UserName': 'root', 'Umask': 0o77, 'ProcessType': 'Interactive'}
 (out / 'daemons/LaunchDaemons/org.unixnu.wifi.supplicant.plist').write_bytes(plistlib.dumps(job))
-# com.apple.prngseedd has the Secure Enclave mix new entropy into the generator. Here is none, its program ends at once, and launchd starts
-# it again and again (58 times in the first 25 minutes of start 18). com.apple.mobileactivationd likewise has no Apple security chip and
-# otherwise stalls App Store / FairPlay certificate requests while launchd retries it every 10s. yzddmr6/onepluspad-2pro-macos disables both
-# (image/disabled-jobs). launchd keeps that on Data and reads it when it loads the job: from the second start on.
+# 禁用平板无对应硬件或高耗资源的系统级后台（prngseedd/mobileactivationd/modelcatalogd/遥测/Time Machine），
+# 并首次关闭全盘 Spotlight 索引（保留用户后续手动 sudo mdutil -a -i on 恢复的能力）。
+system_disabled_jobs = (
+    'com.apple.prngseedd',
+    'com.apple.mobileactivationd',
+    'com.apple.modelcatalogd',
+    'com.apple.analyticsd',
+    'com.apple.backupd',
+    'com.apple.backupd-helper',
+    'com.apple.backupd-auto',
+    'com.apple.SubmitDiagInfo',
+)
+system_disable_script = (
+    '; '.join(f'/bin/launchctl disable system/{name} >/dev/null 2>&1 || true' for name in system_disabled_jobs)
+    + '; if [ ! -f /var/db/.liuqin-spotlight-off ]; then '
+    + '/usr/bin/mdutil -a -i off >/dev/null 2>&1 || true; '
+    + '/usr/bin/touch /var/db/.liuqin-spotlight-off >/dev/null 2>&1 || true; fi'
+)
 quiet = {'Label': 'org.unixnu.disabled-jobs',
-         'ProgramArguments': ['/bin/sh', '-c',
-                              '/bin/launchctl disable system/com.apple.prngseedd; '
-                              '/bin/launchctl disable system/com.apple.mobileactivationd'],
+         'ProgramArguments': ['/bin/sh', '-c', system_disable_script],
          'RunAtLoad': True, 'UserName': 'root'}
 (out / 'daemons/LaunchDaemons/org.unixnu.disabled-jobs.plist').write_bytes(plistlib.dumps(quiet))
+# 8 GB 内存与 GPU 减负（用户登录会话）：禁用无 ANE 支持的 Apple Intelligence/Siri、媒体/照片后台分析、
+# Spotlight 知识图谱及遥测代理；首次默认开启“降低透明度”以大幅降低 120 Hz 下 WindowServer 高斯模糊 GPU 负载
+# （通过 ~/.config/liuqin-8gb-tune-v1 标记保证用户日后在系统设置中手动改回时不会被覆盖，且不删除任何本机应用）。
+user_disabled_agents = (
+    'com.apple.Siri.agent',
+    'com.apple.assistantd',
+    'com.apple.assistant_service',
+    'com.apple.intelligenceplatformd',
+    'com.apple.intelligencetasksd',
+    'com.apple.intelligenceflowd',
+    'com.apple.intelligencecontextd',
+    'com.apple.visualintelligenced',
+    'com.apple.callintelligenced',
+    'com.apple.siriinferenced',
+    'com.apple.siriactionsd',
+    'com.apple.siriknowledged',
+    'com.apple.siriappintentsd',
+    'com.apple.sirittsd',
+    'com.apple.siri.context.service',
+    'com.apple.SiriTTSTrainingAgent',
+    'com.apple.siriusergroundingd',
+    'com.apple.ModelCatalogAgent',
+    'com.apple.mediaanalysisd',
+    'com.apple.photoanalysisd',
+    'com.apple.duetexpertd',
+    'com.apple.suggestd',
+    'com.apple.knowledgeconstructiond',
+    'com.apple.knowledge-agent',
+    'com.apple.tipsd',
+    'com.apple.triald',
+    'com.apple.corespotlightd',
+    'com.apple.corespotlightservice',
+    'com.apple.managedcorespotlightd',
+    'com.apple.spotlightknowledged',
+    'com.apple.spotlightknowledged.importer',
+    'com.apple.spotlightknowledged.updater',
+    'com.apple.analyticsagent',
+    'com.apple.inputanalyticsd',
+    'com.apple.geoanalyticsd',
+    'com.apple.diagnostics_agent',
+    'com.apple.diagnosticextensionsd',
+    'com.apple.diagnosticspushd',
+    'com.apple.DiagnosticsReporter',
+    'com.apple.SoftwareUpdateNotificationManager',
+)
+user_agents_list = ' '.join(user_disabled_agents)
+user_tune_script = (
+    'uid=$(/usr/bin/id -u); '
+    'marker="$HOME/.config/liuqin-8gb-tune-v1"; '
+    f'for svc in {user_agents_list}; do '
+    '/bin/launchctl disable "gui/$uid/$svc" >/dev/null 2>&1 || true; '
+    'if [ ! -f "$marker" ]; then /bin/launchctl bootout "gui/$uid/$svc" >/dev/null 2>&1 || true; fi; '
+    'done; '
+    'if [ ! -f "$marker" ]; then '
+    '/bin/mkdir -p "$HOME/.config"; '
+    '/usr/bin/defaults write com.apple.universalaccess reduceTransparency -bool true >/dev/null 2>&1 || true; '
+    '/usr/bin/defaults write com.apple.assistant.support "Assistant Enabled" -bool false >/dev/null 2>&1 || true; '
+    '/usr/bin/defaults write com.apple.Siri StatusMenuVisible -bool false >/dev/null 2>&1 || true; '
+    '/usr/bin/defaults write com.apple.Siri UserHasDeclinedEnable -bool true >/dev/null 2>&1 || true; '
+    '/usr/bin/touch "$marker" >/dev/null 2>&1 || true; '
+    'fi'
+)
+user_tune = {
+    'Label': 'org.unixnu.liuqin-8gb-tune',
+    'ProgramArguments': ['/bin/sh', '-c', user_tune_script],
+    'RunAtLoad': True,
+    'LimitLoadToSessionType': 'Aqua',
+}
+tune_plist = out / 'daemons/LaunchAgents/org.unixnu.liuqin-8gb-tune.plist'
+tune_plist.write_bytes(plistlib.dumps(user_tune))
+tune_plist.chmod(0o644)
 # 开机同步 NVRAM 中的 MLB 与 ROM（与 IODeviceTree:/ mlb-serial-number 及 en0 MAC 地址一致），供 App Store / FairPlay 读取。
 nvram_script = (
     'for _ in 1 2 3 4 5; do /sbin/ifconfig en0 2>/dev/null | /usr/bin/grep -q "ether " && break; /bin/sleep 1; done; '
