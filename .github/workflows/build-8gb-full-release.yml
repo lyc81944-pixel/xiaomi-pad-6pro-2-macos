@@ -23,6 +23,17 @@ on:
         type: boolean
         required: false
         default: true
+      macos_runner:
+        description: macOS 编译节点（默认 macos-26-intel 4 核且不易排队，也可切 macos-26 / macos-15）
+        type: choice
+        options:
+          - macos-26-intel
+          - macos-26
+          - macos-15
+          - macos-15-intel
+          - xcode-27
+        required: false
+        default: macos-26-intel
 
 permissions:
   contents: write
@@ -33,8 +44,8 @@ concurrency:
 
 jobs:
   build-kernel-delta:
-    name: Build 8GB Kernel & Payload Delta (macOS Apple Silicon)
-    runs-on: macos-26
+    name: Build 8GB Kernel & Payload Delta (${{ inputs.macos_runner || 'macos-26-intel' }})
+    runs-on: ${{ inputs.macos_runner || 'macos-26-intel' }}
     timeout-minutes: 180
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
@@ -54,6 +65,39 @@ jobs:
             echo "error: version must be X.Y.Z, got '$BUILD_VERSION'" >&2
             exit 1
           }
+
+      - name: Select Xcode and free disk space
+        run: |
+          set -euo pipefail
+          df -h /
+          ls -d /Applications/Xcode*.app 2>/dev/null || true
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            else
+              ANY_XCODE=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)
+              [ -n "$ANY_XCODE" ] && XCODE_DEV="$ANY_XCODE/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found" >&2; exit 1; }
+          echo "Using DEVELOPER_DIR=$XCODE_DEV (arch=$(uname -m))"
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          SELECTED_APP="${XCODE_DEV%/Contents/Developer}"
+          for app in /Applications/Xcode*.app; do
+            [ -e "$app" ] || continue
+            [ "$app" = "$SELECTED_APP" ] && continue
+            [ -L "$app" ] && continue
+            echo "Removing unused $app"
+            sudo rm -rf "$app" || true
+          done
+          sudo rm -rf /Library/Developer/CoreSimulator/Volumes/* /Library/Developer/CoreSimulator/Images/* || true
+          df -h /
 
       - name: Check out device repository
         uses: actions/checkout@v4
@@ -93,24 +137,6 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Select Xcode
-        run: |
-          set -euo pipefail
-          XCODE_DEV=""
-          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
-            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
-          else
-            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
-            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
-              XCODE_DEV="$LATEST_26/Contents/Developer"
-            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
-              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
-            fi
-          fi
-          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found" >&2; exit 1; }
-          echo "Using DEVELOPER_DIR=$XCODE_DEV"
-          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
-
       - name: Install host build tools
         run: |
           set -euo pipefail
@@ -135,6 +161,7 @@ jobs:
           echo "$BISON_PREFIX/bin" >> "$GITHUB_PATH"
           echo "$LLVM_PREFIX/bin" >> "$GITHUB_PATH"
           rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          rustup target add --toolchain 1.98.0 aarch64-apple-darwin || true
           rustup run 1.98.0 rustc --version
 
       - name: Extract seed.dbr from upstream base installer.img

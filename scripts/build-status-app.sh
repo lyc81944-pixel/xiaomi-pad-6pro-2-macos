@@ -22,6 +22,10 @@ export SDK=$(xcrun --sdk macosx --show-sdk-path) CC=$(xcrun -f clang) LD=$(xcrun
 printf '#!/bin/bash\nexec codesign --force --sign - "${@: -1}"\n' > "$OUT/sign"; chmod 755 "$OUT/sign"
 export SIGNER="'$OUT/sign'"
 python3 build.py "$OUT/build"
-OUT="$OUT/tests" tests/run
+if [ "$(uname -m)" = arm64 ]; then
+  OUT="$OUT/tests" tests/run
+else
+  echo "Skipping arm64 host test execution on $(uname -m)"
+fi
 codesign --verify --strict "$OUT/build/MiPadTools.app"
 echo "STATUS APP DONE: $OUT/build/MiPadTools.app"
