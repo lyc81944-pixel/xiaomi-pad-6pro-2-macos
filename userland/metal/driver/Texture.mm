@@ -697,7 +697,19 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
 - (NSUInteger)sampleCount { return _shape.samples; }
 - (NSUInteger)arrayLength { return _shape.layers; }
 - (NSUInteger)numFaces { return _shape.faces(); }
-- (MTLTextureUsage)usage { return _shape.usage; }
+- (MTLTextureUsage)usage {
+    if (_shape.usage != MTLTextureUsageUnknown) return _shape.usage;
+    // 当调用方（如 framebufferOnly=NO 的 CAMetalLayer / MTKView）传入 MTLTextureUsageUnknown (0) 时，
+    // 按实际创建的纹理能力展开用途位，避免 Core Image 等框架因读到 0 误判缺少 MTLTextureUsageShaderWrite 而黑屏。
+    MTLTextureUsage actual = MTLTextureUsageUnknown;
+    const bool depth = (_aspects & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
+    if (self.storageMode != MTLStorageModeMemoryless) actual |= MTLTextureUsageShaderRead;
+    if (_shadersWrite) actual |= MTLTextureUsageShaderWrite;
+    if (depth ? (_features & VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT) != 0
+              : (_features & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT) != 0)
+        actual |= MTLTextureUsageRenderTarget;
+    return actual;
+}
 - (MTLTextureSwizzleChannels)swizzle { return _shape.swizzle; }
 - (BOOL)allowGPUOptimizedContents { return _shape.optimizedContents; }
 - (MTLTextureCompressionType)compressionType { return MTLTextureCompressionTypeLossless; }
