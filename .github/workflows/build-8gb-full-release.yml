@@ -34,9 +34,15 @@ on:
           - xcode-27
         required: false
         default: macos-26-intel
+      reuse_delta_run_id:
+        description: 可选：复用已完成 macOS 构建的 Run ID（留空则重新编译 macOS 内核）
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: write
+  actions: read
 
 concurrency:
   group: build-8gb-full-${{ github.ref }}
@@ -45,6 +51,7 @@ concurrency:
 jobs:
   build-kernel-delta:
     name: Build 8GB Kernel & Payload Delta (${{ inputs.macos_runner || 'macos-26-intel' }})
+    if: ${{ inputs.reuse_delta_run_id == '' }}
     runs-on: ${{ inputs.macos_runner || 'macos-26-intel' }}
     timeout-minutes: 180
     env:
@@ -400,6 +407,7 @@ jobs:
   package-and-release:
     name: Assemble 8GB installer.img & Publish Release (Ubuntu)
     needs: build-kernel-delta
+    if: ${{ always() && (needs.build-kernel-delta.result == 'success' || (inputs.reuse_delta_run_id != '' && needs.build-kernel-delta.result == 'skipped')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -418,11 +426,25 @@ jobs:
           submodules: false
           persist-credentials: false
 
-      - name: Download kernel delta artifact from macOS job
+      - name: Download kernel delta artifact from current macOS job
+        if: ${{ inputs.reuse_delta_run_id == '' }}
         uses: actions/download-artifact@v4
         with:
           name: kernel-delta-${{ inputs.version }}
           path: delta-out
+
+      - name: Download kernel delta artifact from previous run
+        if: ${{ inputs.reuse_delta_run_id != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REUSE_RUN_ID: ${{ inputs.reuse_delta_run_id }}
+          BUILD_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p delta-out
+          gh run download "$REUSE_RUN_ID" --repo "$GITHUB_REPOSITORY" -n "kernel-delta-${BUILD_VERSION}" -D delta-out
+          ls -lh delta-out/
+          cat delta-out/delta.json
 
       - name: Install Linux installer build dependencies
         run: |
