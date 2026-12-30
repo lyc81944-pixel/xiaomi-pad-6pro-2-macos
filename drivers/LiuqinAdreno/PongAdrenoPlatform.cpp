@@ -29,6 +29,8 @@ volatile uint32_t native_liuqin_gpu_stats[8];
 char native_liuqin_gpu_phase[64];
 char native_liuqin_gpu_log[2048];
 extern volatile uint32_t native_gpu_dcvs[15];
+extern volatile uint64_t native_liuqin_gpu_submits;
+extern volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
 extern volatile uint32_t native_keyboard_input_count __attribute__((weak_import)); // LiuqinKeyboard.cpp
 extern volatile uint32_t native_heat_limit_pm[4] __attribute__((weak_import)); // ThermalProbe.cpp
@@ -677,7 +679,8 @@ static void gpu_dcvs_loop(void *, wait_result_t)
     PE_parse_boot_argn("gpu-dcvs-boost-ms", &boost_ms, sizeof(boost_ms));
     uint64_t boost_abs = 0, wake_abs = 0;
     nanoseconds_to_absolutetime(uint64_t(boost_ms) * 1000000ull, &boost_abs);
-    nanoseconds_to_absolutetime(50000000ull, &wake_abs);
+    /* 唤醒提频保持 150 ms，覆盖 120 Hz 窗口切换启动阶段 */
+    nanoseconds_to_absolutetime(150000000ull, &wake_abs);
 
     uint32_t mhz[PongAdrenoPowerLevelCount + 1] = {}; // by level, 1 the lowest
     for (unsigned l = 1; l <= PongAdrenoPowerLevelCount; ++l) mhz[l] = PongAdrenoPowerLevels[PongAdrenoPowerLevelCount - l].hz / 1000000u;
@@ -692,10 +695,14 @@ static void gpu_dcvs_loop(void *, wait_result_t)
     uint64_t idle_since = last_t, touch_end = 0, wake_end = 0;
     uint64_t win_busy = 0, win_ns = 0, win_mhz = 0;
     uint32_t touches = user_inputs();
+    uint64_t last_submits = __atomic_load_n(&native_liuqin_gpu_submits, __ATOMIC_RELAXED);
+    uint32_t last_swaps = (&native_legacy_swapstat != nullptr) ? native_legacy_swapstat[0] : 0;
     bool idle = false;
+    bool was_off = false;
 
     for (;;) {
-        IOSleep(16);
+        /* 亮屏 8 ms 对齐 120 Hz 帧周期，息屏 64 ms 降低后台唤醒功耗 */
+        IOSleep(was_off ? 64 : 8);
         const uint64_t busy = gmu_busy_ticks();
         const uint64_t t = mach_absolute_time();
         uint64_t ns = 0;
@@ -713,8 +720,14 @@ static void gpu_dcvs_loop(void *, wait_result_t)
         const bool screen_off = (&native_backlight_stats != nullptr) &&
                                 (native_backlight_stats[0] >= 3) &&
                                 (native_backlight_stats[2] == 0);
+        was_off = screen_off;
         const uint32_t cur_mhz = mhz[cur];
-        const bool active = (busy_ns * 100ull >= ns) ||
+        const uint64_t cur_submits = __atomic_load_n(&native_liuqin_gpu_submits, __ATOMIC_RELAXED);
+        const uint32_t cur_swaps = (&native_legacy_swapstat != nullptr) ? native_legacy_swapstat[0] : 0;
+        const bool new_work = (cur_submits != last_submits) || (cur_swaps != last_swaps);
+        last_submits = cur_submits;
+        last_swaps = cur_swaps;
+        const bool active = new_work || (busy_ns * 100ull >= ns) ||
                             (rd(windows[PongGpuCore], 0x2018u) != rd(windows[PongGpuCore], 0x201cu));
 
         unsigned want = cur;
@@ -729,7 +742,8 @@ static void gpu_dcvs_loop(void *, wait_result_t)
             if (!active) {
                 uint64_t quiet = 0;
                 absolutetime_to_nanoseconds(t - idle_since, &quiet);
-                if (quiet >= 80000000ull) {
+                /* 放宽空闲回落延时至 250 ms，避免浏览停顿间隙立刻掉回低频引起下次交互掉帧 */
+                if (quiet >= 250000000ull) {
                     want = floor;
                     rested = true;
                 }
@@ -748,7 +762,7 @@ static void gpu_dcvs_loop(void *, wait_result_t)
             }
             uint64_t least = 0;
             if (t < touch_end) least = LQ_GPU_INPUT_MHZ;
-            else if (t < wake_end) least = cur_mhz * 2u > 580u ? cur_mhz * 2u : 580u;
+            else if (t < wake_end) least = cur_mhz * 2u > 645u ? cur_mhz * 2u : 645u;
             const unsigned least_level = lq_gpu_level_for(mhz, PongAdrenoPowerLevelCount, least);
             if (want < least_level) want = least_level;
             if (want < floor) want = floor;

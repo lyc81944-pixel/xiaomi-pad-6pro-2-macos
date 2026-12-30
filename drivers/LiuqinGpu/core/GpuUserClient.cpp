@@ -21,6 +21,8 @@ IOReturn native_gop_handoff_call(uint32_t op,task_t,const void *in,size_t in_byt
 IOMemoryDescriptor *native_gop_handoff_memory(void);
 IOMemoryDescriptor *native_gop_handoff_frame(uint64_t sequence);
 void native_gop_handoff_abandon(void);
+extern volatile uint64_t native_liuqin_gpu_submits;
+void sheng_sched_note_gpu_client_thread(void);
 }
 static_assert(uint32_t(GpuFrameBgra)==uint32_t(NGP_BGRX8888) && uint32_t(GpuFrameHalfLinear)==uint32_t(NGP_RGBA16F_LINEAR) &&
     uint32_t(GpuFrameHalfEncoded)==uint32_t(NGP_RGBA16F_ENCODED));
@@ -275,6 +277,10 @@ IOReturn LiuqinGpuUserClient::call(uint32_t method,const void *in,uint32_t in_by
     case GpuMethodSubmit: {
         GpuSubmitted submitted;
         status=gDevice->submit(connection_,in,in_bytes,&submitted.value);
+        if(!status) {
+            __atomic_fetch_add(&native_liuqin_gpu_submits,1ull,__ATOMIC_RELAXED);
+            sheng_sched_note_gpu_client_thread();
+        }
         return status?status:reply(submitted);
     }
     case GpuMethodWait: return gDevice->wait(connection_,in,in_bytes);

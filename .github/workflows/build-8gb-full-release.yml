@@ -320,7 +320,7 @@ jobs:
           chmod +x scripts/package.sh
           bash scripts/package.sh --os macos --page-size 16k --gpu-backend m2v \
             --uefi "$UNIXNU_UEFI" --data-ramdisk "$UNIXNU_DATA_RAMDISK" \
-            --kernel-arg usb=4 --kernel-arg exec-log=1 --kernel-arg build-tag=a --kernel-arg gpu-turnip=1
+            --kernel-arg gpu-turnip=1
 
       - name: Produce kernel payload.zst delta and 8GB front.bin
         env:

@@ -72,6 +72,8 @@ struct native_cpufreq_rec {uint64_t abs; uint16_t vote_mhz[3], state_mhz[3], bus
 struct native_cpufreq_rec *native_cpufreq_ring;
 volatile uint32_t native_cpufreq_count;
 extern volatile uint32_t native_adreno_method_stats[20][4] __attribute__((weak_import));
+extern volatile uint64_t native_liuqin_gpu_submits __attribute__((weak_import));
+extern volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
 extern volatile uint32_t native_keyboard_input_count __attribute__((weak_import));   // LiuqinKeyboard.cpp
 extern volatile uint32_t native_heat_limit_pm[4] __attribute__((weak_import));   // ThermalProbe.cpp
@@ -234,17 +236,32 @@ uint32_t userInputs() {
     return (&native_hid_input_events ? native_hid_input_events[6] : 0) + (&native_keyboard_input_count ? native_keyboard_input_count : 0);
 }
 
+// 综合 TurnipMetal 提交、帧交换计数与 m2v 计数，避免 liuqin TurnipMetal 路径下 framing 失效。
+uint64_t frameActivity() {
+    const uint64_t turnip = &native_liuqin_gpu_submits ? __atomic_load_n(&native_liuqin_gpu_submits, __ATOMIC_RELAXED) : 0;
+    const uint64_t swaps = &native_legacy_swapstat ? native_legacy_swapstat[0] : 0;
+    const uint64_t m2v = &native_adreno_method_stats ? native_adreno_method_stats[5][0] : 0;
+    return turnip + swaps + m2v;
+}
+
 void governorThread(void *, wait_result_t) {
+    /* 亮屏 8 ms 对齐 120 Hz 帧周期；降频延迟 8 窗口（64 ms），P 核静默回落 24 窗口（192 ms） */
+    constexpr unsigned kDownWindows = 8;
+    constexpr unsigned kQuietWindows = 24;
+    constexpr uint32_t kBrightEFloorKHz = 600000;
     uint64_t lastIdle[kCpus] = {}, lastT = mach_absolute_time();
     for (unsigned c = 0; c < kCpus; ++c) lastIdle[c] = sheng_cpu_idle_mach((int)c);
     unsigned cur[3] = {}, down[3] = {}, quiet[3] = {};
     bool ready[3] = {};
-    uint64_t boostAbs = 0, boostEnd = 0;
+    uint64_t boostAbs = 0, boostEnd = 0, wakeBoostAbs = 0;
     nanoseconds_to_absolutetime((uint64_t)gBoostMs * 1000000, &boostAbs);
+    nanoseconds_to_absolutetime(250000000ull, &wakeBoostAbs);
     uint32_t touches = userInputs();
     uint64_t frameAbs = 0, frameEnd = 0;
     nanoseconds_to_absolutetime((uint64_t)gFrameMs * 1000000, &frameAbs);
-    uint32_t submits = &native_adreno_method_stats ? native_adreno_method_stats[5][0] : 0, recent = 0;
+    uint64_t submits = frameActivity();
+    uint32_t recent = 0;
+    bool wasFraming = false;
     uint64_t winNs = 0, khzNs[3] = {}, busyNs[3] = {};
     uint32_t changes[3] = {};
     uint32_t full[3] = {}, late[3] = {};
@@ -256,7 +273,7 @@ void governorThread(void *, wait_result_t) {
             wasOff = screenOff;
             if (sheng_wifi_awdl_panel_power) sheng_wifi_awdl_panel_power(!screenOff);
         }
-        IOSleep(screenOff ? 64 : 16);
+        IOSleep(screenOff ? 64 : 8);
         const uint64_t t = mach_absolute_time(), dt = t - lastT;
         lastT = t;
         if (!dt) continue;
@@ -265,16 +282,22 @@ void governorThread(void *, wait_result_t) {
             if (t >= boostEnd) native_cpufreq_boosts = native_cpufreq_boosts + 1;
             boostEnd = t + boostAbs;
         }
-        if (!screenOff && frameAbs && &native_adreno_method_stats) {
-            const uint32_t now = native_adreno_method_stats[5][0];
-            recent = ((recent << 1) | (now != submits)) & 15;
+        if (!screenOff && frameAbs) {
+            const uint64_t now = frameActivity();
+            const bool activeFrame = now != submits;
+            recent = ((recent << 1) | (activeFrame ? 1u : 0u)) & 15u;
             submits = now;
             if (__builtin_popcount(recent) >= 2) {
-                if (t >= frameEnd) native_cpufreq_frame[0] = native_cpufreq_frame[0] + 1;
+                if (t >= frameEnd) {
+                    native_cpufreq_frame[0] = native_cpufreq_frame[0] + 1;
+                    /* 画面由静转连续动画（含蓝牙/USB 键鼠触发的窗口切换与应用启动）：给予 250 ms 短时全核提频 */
+                    if (!wasFraming && t >= boostEnd) boostEnd = t + wakeBoostAbs;
+                }
                 frameEnd = t + frameAbs;
             }
         }
         const bool framing = !screenOff && (t < frameEnd);
+        wasFraming = framing;
         if (framing) native_cpufreq_frame[1] = native_cpufreq_frame[1] + 1;
         const bool boost = !screenOff && (t < boostEnd);
         uint64_t busy[3] = {};   // per mille of the busiest CPU
@@ -306,8 +329,9 @@ void governorThread(void *, wait_result_t) {
                 ready[d] = true;
             }
             unsigned want = l.count - 1;
-            if (busy[d] < 900) {
-                const uint64_t need = l.khz[cur[d]] * busy[d] * 125 / 100000;
+            /* 80% 忙立即冲顶，schedutil 裕量 1.35x 加快应用启动与窗口切换爬坡 */
+            if (busy[d] < 800) {
+                const uint64_t need = l.khz[cur[d]] * busy[d] * 135 / 100000;
                 want = 0;
                 while (want + 1 < l.count && l.khz[want] < need) ++want;
             }
@@ -328,24 +352,30 @@ void governorThread(void *, wait_result_t) {
             }
             if (framing)
                 while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[l.count - 1] * gFramePct) ++want;
-            if (d > 0) {
+            if (d == 0) {
+                /* 拯救亮屏下长期趴在 288 MHz 的 A510 小核（WindowServer / backboardd 常用核心） */
+                if (!screenOff) {
+                    if (boost) want = l.count - 1;
+                    else while (want + 1 < l.count && l.khz[want] < kBrightEFloorKHz) ++want;
+                }
+            } else {
                 quiet[d] = busy[d] < 100 ? quiet[d] + 1 : 0;
                 if (screenOff) {
                     const unsigned cap = l.count > 3 ? l.count / 3 : 0;
                     if (want > cap) want = cap;
                 } else if (boost) want = l.count - 1;
-                else if (quiet[d] < 12)
+                else if (quiet[d] < kQuietWindows)
                     while (want + 1 < l.count && l.khz[want] * 2 < l.khz[l.count - 1]) ++want;
             }
             if (&native_heat_limit_pm) {
                 const unsigned top = heat_limit_top(l.khz, 0, l.count - 1, native_heat_limit_pm[d]);
                 if (want > top) want = top;
-                if (cur[d] > top) down[d] = 4;   // at once
+                if (cur[d] > top) down[d] = kDownWindows;   // at once
             }
             if (want > cur[d]) {
                 cur[d] = want; down[d] = 0; setLevel(d, want); ++changes[d];
             } else if (want < cur[d]) {
-                if (++down[d] >= 4) {cur[d] = want; down[d] = 0; setLevel(d, want); ++changes[d];}
+                if (++down[d] >= kDownWindows) {cur[d] = want; down[d] = 0; setLevel(d, want); ++changes[d];}
             } else {
                 down[d] = 0;
             }
@@ -394,7 +424,7 @@ extern "C" void sheng_cpufreq_poll(void) {
 }
 
 extern "C" void sheng_cpufreq_probe(void) {
-    unsigned mode = 0, capMHz = 0, minMHz = 0, boostMs = 1000, frameMs = 300, framePct = 60;
+    unsigned mode = 0, capMHz = 0, minMHz = 0, boostMs = 1000, frameMs = 300, framePct = 70;
     PE_parse_boot_argn("cpufreq", &mode, sizeof(mode));
     PE_parse_boot_argn("cpufreq-cap", &capMHz, sizeof(capMHz));
     PE_parse_boot_argn("cpufreq-min", &minMHz, sizeof(minMHz));

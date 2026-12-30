@@ -138,7 +138,6 @@
   "no-lc=1",
   "gpu-addon=1",
   "ci-mps=0",
-  "log=1",
   "build-tag=lq-mac27",
   "apfs-boot-shim=1",
   "usb=1",

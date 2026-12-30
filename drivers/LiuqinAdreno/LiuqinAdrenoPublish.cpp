@@ -27,7 +27,10 @@ extern "C" volatile uint32_t native_adreno_table_switches[8];
  * NativeAdrenoPublish/Submit; avoids arm64e chained fixup imports in XnuPrelink. */
 // boot_log_export_put is provided by the upstream diagnostic BootLog in the kernel archive.
 extern "C" __attribute__((weak)) kern_return_t iokit_physical_descriptor_close_notify(IOMemoryDescriptor *, void (*)(void *), void *) { return KERN_NOT_SUPPORTED; }
-extern "C" { volatile uint32_t native_gpu_dcvs[15]; }
+extern "C" {
+volatile uint32_t native_gpu_dcvs[15];
+volatile uint64_t native_liuqin_gpu_submits;
+}
 
 namespace {
 PongCpBackend *gBackend = nullptr;

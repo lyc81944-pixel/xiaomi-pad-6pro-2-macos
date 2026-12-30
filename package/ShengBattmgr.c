@@ -36,11 +36,12 @@ static const struct {uint8_t opcode, property, slow;} kFields[BmFields] = {
     [BmChargeType] = {SHENG_BATTMGR_OP_BATTERY_GET, 3, 0},
     [BmThermalLevel] = {SHENG_BATTMGR_OP_BATTERY_GET, 10, 0},
     [BmChargeCurrent] = {SHENG_BATTMGR_OP_BATTERY_GET, 12, 0},
-    [BmRealType] = {SHENG_BATTMGR_OP_BOARD_GET, 0x07, 0},
-    [BmPowerMax] = {SHENG_BATTMGR_OP_BOARD_GET, 0x33, 0},
-    [BmPdVerified] = {SHENG_BATTMGR_OP_BOARD_GET, 0x18, 0},
-    [BmAuthentic] = {SHENG_BATTMGR_OP_BOARD_GET, 0x03, 1},
-    [BmSlaveAuthentic] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa5, 1},
+    /* SM8475 (liuqin) ADSP 小米扩展属性编号（0x50，已由 liuqin qcom_battmgr 硬件实测确认） */
+    [BmRealType] = {SHENG_BATTMGR_OP_BOARD_GET, 6, 0},
+    [BmPowerMax] = {SHENG_BATTMGR_OP_BOARD_GET, 46, 0},
+    [BmPdVerified] = {SHENG_BATTMGR_OP_BOARD_GET, 19, 0},
+    [BmAuthentic] = {SHENG_BATTMGR_OP_BOARD_GET, 3, 1},
+    [BmSlaveAuthentic] = {SHENG_BATTMGR_OP_BOARD_GET, 139, 1},
     [BmInputSuspend] = {SHENG_BATTMGR_OP_BOARD_GET, 0x2a, 0},
 };
 #define NO_CYCLE 0xff

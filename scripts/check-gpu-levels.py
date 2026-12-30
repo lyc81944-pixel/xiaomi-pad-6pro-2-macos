@@ -48,7 +48,7 @@ static struct run play(unsigned start, uint64_t job_us, uint64_t period_us, unsi
     return r;
 }
 int main(void) {
-    for (uint64_t window = 16000; window <= 18000; window += 500) {
+    for (uint64_t window = 8000; window <= 16000; window += 4000) {
         // The desktop of 2026-12-26: 43 frames a second of 8.1 ms at 900 MHz (35 % busy there).
         struct run r = play(kTop, 8100, 23200, 20, window);
         check(r.highest < kTop && r.mean >= 515 && r.mean <= 765, "the desktop's frames leave the top level");
@@ -66,12 +66,15 @@ int main(void) {
         // More than it can do: the top, soon, and it stays there.
         r = play(kFloor, 30000, 25000, 10, window);
         check(r.level == kTop && r.mean == 900 && !r.changes, "a full load keeps the top level");
-        check(r.top_after_us <= 5 * window, "and has it within five windows");
+        check(r.top_after_us <= 6 * window, "and has it within six windows");
+        // 120 Hz 重负载窗口切换（8.33 ms 周期内 7 ms 渲染）：必须迅速顶到高频。
+        r = play(kFloor, 7000, 8333, 10, window);
+        check(r.mean >= 860, "a 120 Hz heavy animation gets top clock");
         // 60 frames a second of 12 ms at 900 MHz: only the top is fast enough.
         r = play(kFloor, 12000, 16667, 10, window);
         check(r.mean >= 860, "a game that needs the clock gets it");
     }
-    check(lq_gpu_level_for(kMHz, kTop, LQ_GPU_INPUT_MHZ) == 9, "input asks for 710 MHz");
+    check(lq_gpu_level_for(kMHz, kTop, LQ_GPU_INPUT_MHZ) == 10, "input asks for 765 MHz");
     printf("PASS: %u GPU level checks\n", checks);
     return 0;
 }

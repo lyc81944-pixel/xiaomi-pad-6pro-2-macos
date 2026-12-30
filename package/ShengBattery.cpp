@@ -110,6 +110,7 @@ class ShengBattery : public IOPMPowerSource {
     ShengBattmgr bm;
     ShengChargeAuth auth;
     bool chargeAuthEnabled = true;
+    bool allowStandardPps = true;
     bool cableKnown = false, usbDisconnected = false;
     uint32_t cableGeneration = 0;
     IOTimerEventSource *authTimer = nullptr;
@@ -121,6 +122,17 @@ class ShengBattery : public IOPMPowerSource {
     // charger rows before it show what the port was doing without the reset.
     uint32_t ucsiDelayMs = 0;
     bool ucsiPending = false;
+
+    /* 综合 ADSP 报告的真实适配器协议（优先保留 PD_PPS=8，避免被 UCSI 的泛 PD 标志覆盖）。 */
+    int detectedUsbType(int fallback) const {
+        if (((bm.valid >> BmRealType) & 1) && bm.value[BmRealType] >= 6 && bm.value[BmRealType] <= 8)
+            return bm.value[BmRealType];
+        if (((bm.valid >> BmUsbType) & 1) && bm.value[BmUsbType] >= 6 && bm.value[BmUsbType] <= 8)
+            return bm.value[BmUsbType];
+        if (((bm.valid >> BmUsbAdapter) & 1) && bm.value[BmUsbAdapter] >= 6 && bm.value[BmUsbAdapter] <= 8)
+            return bm.value[BmUsbAdapter];
+        return fallback;
+    }
 
     bool observeCable() {
         uint32_t generation = 0, status = 0;
@@ -134,7 +146,8 @@ class ShengBattery : public IOPMPowerSource {
         }
         const int connected = ((status >> 19) & 1) && !usbDisconnected;
         const int pd_sink = ((status >> 16) & 7) == 3 && !((status >> 20) & 1);
-        sheng_charge_auth_observe(&auth, connected, pd_sink ? 6 : 5, now);
+        const int usb_type = connected ? detectedUsbType(pd_sink ? 6 : 5) : 0;
+        sheng_charge_auth_observe(&auth, connected, usb_type, now);
         return true;
     }
 
@@ -208,7 +221,20 @@ class ShengBattery : public IOPMPowerSource {
     // macOS's own name for what flows in and out, which status displays read. The firmware reports the USB port's voltage and current.
     void telemetry(const ShengBatterySnapshot &s) {
         const bool usb = (bm.valid >> BmUsbVoltage) & 1 && (bm.valid >> BmUsbCurrent) & 1;
-        const int mv = usb ? bm.value[BmUsbVoltage] / 1000 : 0, ma = usb ? bm.value[BmUsbCurrent] / 1000 : 0;
+        int mv = usb ? bm.value[BmUsbVoltage] / 1000 : 0, ma = usb ? bm.value[BmUsbCurrent] / 1000 : 0;
+        /* 电荷泵高压快充工作期间，常规 USB current_now 可能为 0；合并双路 bq2597x 电荷泵输入电压电流 */
+        if (s.external && ma <= 0 && ((auth.diagnostic_valid >> ChargePumpVoltage) & 1u)) {
+            int p_mv = auth.diagnostic[ChargePumpVoltage];
+            if (p_mv >= 100000) p_mv /= 1000;
+            int p1 = ((auth.diagnostic_valid >> ChargePump1Current) & 1u) ? auth.diagnostic[ChargePump1Current] : 0;
+            int p2 = ((auth.diagnostic_valid >> ChargePump2Current) & 1u) ? auth.diagnostic[ChargePump2Current] : 0;
+            if (p1 >= 100000) p1 /= 1000;
+            if (p2 >= 100000) p2 /= 1000;
+            if (p_mv > 0 && p1 + p2 > 0) {
+                mv = p_mv;
+                ma = p1 + p2;
+            }
+        }
         const lq_power p = lq_power_flow(s.external, mv, ma, s.voltage_mv, s.current_ma);
         const struct {const char *key; int64_t value;} rows[5] = {{"SystemVoltageIn", s.external ? mv : 0},
             {"SystemCurrentIn", s.external ? ma : 0}, {"SystemPowerIn", p.in_mw}, {"BatteryPower", p.battery_mw}, {"SystemLoad", p.load_mw}};
@@ -382,10 +408,9 @@ class ShengBattery : public IOPMPowerSource {
         if (result == BmCycleDone) {
             publish();
             if (!observeCable() && (bm.valid >> BmUsbOnline) & 1) {
-                int type = (bm.valid >> BmUsbAdapter) & 1 ? bm.value[BmUsbAdapter] : 0;
-                if (!type && (bm.valid >> BmUsbType) & 1) type = bm.value[BmUsbType];
-                if (type < 6 && (bm.valid >> BmRealType) & 1 && bm.value[BmRealType] >= 6 && bm.value[BmRealType] <= 8)
-                    type = bm.value[BmRealType];
+                int fallback = (bm.valid >> BmUsbAdapter) & 1 ? bm.value[BmUsbAdapter] : 0;
+                if (!fallback && (bm.valid >> BmUsbType) & 1) fallback = bm.value[BmUsbType];
+                const int type = bm.value[BmUsbOnline] ? detectedUsbType(fallback) : 0;
                 sheng_charge_auth_observe(&auth, bm.value[BmUsbOnline], type, chargeNowMs());
             }
         }
@@ -404,6 +429,7 @@ class ShengBattery : public IOPMPowerSource {
                 self->authTimer->cancelTimeout();
                 sheng_battmgr_init(&self->bm);
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
+                sheng_charge_auth_set_allow_pps(&self->auth, self->allowStandardPps);
                 self->cableKnown = self->usbDisconnected = false;
                 self->bm.sdp_limit_ua = self->sdpLimit;
                 self->wasUp = false;
@@ -418,6 +444,8 @@ class ShengBattery : public IOPMPowerSource {
                 sheng_adsp_send(self->channel, enable, sheng_battmgr_enable_request(enable));
                 if (qcom_ucsi_start && self->ucsiDelayMs) {self->ucsiPending = true; self->ucsiTimer->setTimeoutMS(self->ucsiDelayMs);}
                 else if (qcom_ucsi_start) self->ucsiSend(qcom_ucsi_start(self->ucsiOut));
+                /* ADSP 通道就绪即主动完成双电量计认证，避免插线时延迟 */
+                if (self->chargeAuthEnabled) sheng_charge_auth_start_gauges(&self->auth, chargeNowMs());
                 sheng_battmgr_refresh(&self->bm, 1);
                 self->pump();
                 self->refresh->setTimeoutMS(kRefreshMs);
@@ -426,6 +454,7 @@ class ShengBattery : public IOPMPowerSource {
                 self->request->cancelTimeout(); self->authTimer->cancelTimeout();
                 sheng_battmgr_init(&self->bm); self->bm.sdp_limit_ua = self->sdpLimit;
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
+                sheng_charge_auth_set_allow_pps(&self->auth, self->allowStandardPps);
                 self->cableKnown = self->usbDisconnected = false;
             }
         }
@@ -503,11 +532,15 @@ class ShengBattery : public IOPMPowerSource {
 public:
     bool startBattery() {
         sheng_battmgr_init(&bm);
-        // Disable sheng-specific dual-cell 120W charge auth by default on liuqin.
-        uint32_t authentication = 0;
+        /* 默认开启 SM8475 liuqin 双电量计认证 + 67W MiPPS / 标准 PPS 快充放行（可用 charge-auth=0 关闭） */
+        uint32_t authentication = 1;
         PE_parse_boot_argn("charge-auth", &authentication, sizeof authentication);
         chargeAuthEnabled = authentication != 0;
+        uint32_t allowPps = 1;
+        PE_parse_boot_argn("charge-auth-pps", &allowPps, sizeof allowPps);
+        allowStandardPps = allowPps != 0;
         sheng_charge_auth_init(&auth, chargeAuthEnabled ? &kChargeCrypto : nullptr);
+        sheng_charge_auth_set_allow_pps(&auth, allowStandardPps);
         uint32_t ma = 0;
         if (PE_parse_boot_argn("usb-sdp-ma", &ma, sizeof ma)) bm.sdp_limit_ua = ma > 3000 ? 3000000u : ma * 1000u;
         sdpLimit = bm.sdp_limit_ua;
