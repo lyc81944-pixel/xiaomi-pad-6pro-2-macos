@@ -16,7 +16,9 @@ import shutil
 import struct
 import subprocess
 import sys
+import time
 import tomllib
+import urllib.error
 import urllib.request
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -46,15 +48,39 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def fetch_candidates(url):
+    candidates = [url]
+    prefix = 'https://ports.ubuntu.com/ubuntu-ports/'
+    if url.startswith(prefix):
+        tail = url[len(prefix):]
+        candidates.extend([
+            f'http://ports.ubuntu.com/ubuntu-ports/{tail}',
+            f'https://mirrors.edge.kernel.org/ubuntu-ports/{tail}',
+            f'https://mirrors.ocf.berkeley.edu/ubuntu-ports/{tail}',
+        ])
+    return candidates
+
+
 def fetch(name, pin, folder):
     path = folder / pin['url'].rsplit('/', 1)[1]
-    if not path.exists() or sha(path.read_bytes()) != pin['sha256']:
-        with urllib.request.urlopen(pin['url'], timeout=120) as reply:
-            data = reply.read()
-        if sha(data) != pin['sha256']:
-            raise SystemExit(f'{name}: not the file installer/inputs.toml names')
-        path.write_bytes(data)
-    return path
+    if path.exists() and sha(path.read_bytes()) == pin['sha256']:
+        return path
+    last_err = None
+    for candidate in fetch_candidates(pin['url']):
+        for attempt in range(3):
+            req = urllib.request.Request(candidate, headers={'User-Agent': 'curl/8.5.0', 'Accept': '*/*'})
+            try:
+                with urllib.request.urlopen(req, timeout=120) as reply:
+                    data = reply.read()
+                if sha(data) != pin['sha256']:
+                    raise SystemExit(f'{name}: sha256 mismatch from {candidate}')
+                path.write_bytes(data)
+                return path
+            except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+                last_err = f'{candidate}: {exc}'
+                if attempt < 2:
+                    time.sleep(2 * (attempt + 1))
+    raise SystemExit(f'{name}: failed to download ({last_err})')
 
 
 def run(*command, **options):
@@ -209,7 +235,7 @@ def main():
     inputs.mkdir(parents=True, exist_ok=True)
     pins = tomllib.loads((REPO / 'installer/inputs.toml').read_text())
     pins = {**{k: v for k, v in pins.items() if k != 'deb'}, **{f'deb.{k}': v for k, v in pins['deb'].items()}}
-    with ThreadPoolExecutor(6) as pool:
+    with ThreadPoolExecutor(3) as pool:
         files = dict(zip(pins, pool.map(lambda name: fetch(name, pins[name], inputs), pins)))
 
     page, kernel, ramdisk, dtb, _ = start_image.boot_parts(files['ubuntu'].read_bytes())
