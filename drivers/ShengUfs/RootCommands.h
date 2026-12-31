@@ -648,32 +648,46 @@ static IOReturn hostReadRuns (uint8_t lun, const UfsReadRun *runs, unsigned coun
 }
 
 // ---- Persistent store and log windows ------------------------------------------------------------------------------
-// The only place this driver writes. At most two windows of 4096-byte LBAs on LUN 0 (the Data store and the diagnostic log),
-// each opened once by its integration after it has proved that the window lies inside the userdata partition and clear of the
-// root image; every write is checked against them again here, so nothing outside them can be written even if a caller is wrong.
-static bool gStoreOpen = false, gLogOpen = false;
-static uint64_t gStoreFirst = 0, gStoreBlocks = 0, gLogFirst = 0, gLogBlocks = 0;
+// The only place this driver writes. At most three disjoint windows of 4096-byte LBAs on LUN 0 (the Data store, the diagnostic log,
+// and the OTA staging region inside the trailing 1024 MiB reserve), each opened once after proving it lies inside the macos/userdata
+// partition and clear of the root image; every write is checked against them again here, so nothing outside them can be written.
+static bool gStoreOpen = false, gLogOpen = false, gOtaOpen = false;
+static uint64_t gStoreFirst = 0, gStoreBlocks = 0, gLogFirst = 0, gLogBlocks = 0, gOtaFirst = 0, gOtaBlocks = 0;
 
 static bool hostLogOpen (uint64_t first, uint64_t blocks)
 {
   if (gLogOpen || !blocks || first > 0xffffffffULL || blocks > 0xffffffffULL - first) return false;
   if (gStoreOpen && first < gStoreFirst + gStoreBlocks && gStoreFirst < first + blocks) return false;
+  if (gOtaOpen && first < gOtaFirst + gOtaBlocks && gOtaFirst < first + blocks) return false;
   gLogFirst = first;
   gLogBlocks = blocks;
   gLogOpen = true;
   return true;
 }
 
+static bool hostOtaOpen (uint64_t first, uint64_t blocks)
+{
+  if (gOtaOpen || !blocks || first > 0xffffffffULL || blocks > 0xffffffffULL - first) return false;
+  if (gStoreOpen && first < gStoreFirst + gStoreBlocks && gStoreFirst < first + blocks) return false;
+  if (gLogOpen && first < gLogFirst + gLogBlocks && gLogFirst < first + blocks) return false;
+  gOtaFirst = first;
+  gOtaBlocks = blocks;
+  gOtaOpen = true;
+  return true;
+}
+
 static bool hostInWindow (uint64_t lba, uint32_t blocks)
 {
   if (gStoreOpen && lba >= gStoreFirst && lba - gStoreFirst < gStoreBlocks && blocks <= gStoreBlocks - (lba - gStoreFirst)) return true;
-  return gLogOpen && lba >= gLogFirst && lba - gLogFirst < gLogBlocks && blocks <= gLogBlocks - (lba - gLogFirst);
+  if (gLogOpen && lba >= gLogFirst && lba - gLogFirst < gLogBlocks && blocks <= gLogBlocks - (lba - gLogFirst)) return true;
+  return gOtaOpen && lba >= gOtaFirst && lba - gOtaFirst < gOtaBlocks && blocks <= gOtaBlocks - (lba - gOtaFirst);
 }
 
 static bool hostStoreOpen (uint64_t first, uint64_t blocks)
 {
   if (gStoreOpen || !blocks || first > 0xffffffffULL || blocks > 0xffffffffULL - first) return false;
   if (gLogOpen && first < gLogFirst + gLogBlocks && gLogFirst < first + blocks) return false;
+  if (gOtaOpen && first < gOtaFirst + gOtaBlocks && gOtaFirst < first + blocks) return false;
   gStoreFirst = first;
   gStoreBlocks = blocks;
   gStoreOpen = true;
@@ -720,7 +734,7 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
 // SYNCHRONIZE CACHE(10) for the whole LUN: every write that completed before this call is on the medium when it returns.
 static IOReturn hostSyncCache (void)
 {
-  if (!gHost.ready || (!gStoreOpen && !gLogOpen)) return kIOReturnNotReady;
+  if (!gHost.ready || (!gStoreOpen && !gLogOpen && !gOtaOpen)) return kIOReturnNotReady;
   bool pooled;
   const UfsSlot slot = hostSlotTake (&pooled);
   uint8_t cdb[10] = { 0x35 };

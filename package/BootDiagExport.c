@@ -2073,3 +2073,103 @@ int boot_diag_stream(boot_diag_emit_t emit, void *arg) {
   IOFreeAligned(chunk, DiagChunk);
   return rc;
 }
+
+// ---- 开机状态离线 OTA 暂存接口（root 专用，仅限 256 MiB 独立保留窗口） ----
+#include "LiuqinOtaStage.h"
+extern int native_ufs_ota_open(uint64_t *blocks, const char **why) __attribute__((weak_import));
+extern int native_ufs_ota_write(uint64_t rel, uint32_t blocks, const void *src) __attribute__((weak_import));
+extern int native_ufs_ota_read(uint64_t rel, uint32_t blocks, void *dst) __attribute__((weak_import));
+extern int native_ufs_ota_sync(void) __attribute__((weak_import));
+
+static int unixnu_ota_status SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  char text[256];
+  uint64_t total_blocks = 0;
+  const char *why = "unsupported";
+  if (!&native_ufs_ota_open || !&native_ufs_ota_read || native_ufs_ota_open(&total_blocks, &why) != 1 || total_blocks < 2) {
+    const int n = snprintf(text, sizeof text, "ready=0 reason=%s", why && *why ? why : "unavailable");
+    return SYSCTL_OUT(req, text, (size_t)(n > 0 ? n : 0) + 1);
+  }
+  uint8_t *hdr = IOMallocData(LIUQIN_OTA_BLOCK_BYTES);
+  if (!hdr) return ENOMEM;
+  int staged = 0;
+  struct liuqin_ota_header parsed;
+  memset(&parsed, 0, sizeof parsed);
+  if (native_ufs_ota_read(0, 1, hdr) == 1) {
+    staged = liuqin_ota_parse_header_block(hdr, (total_blocks - 1ull) * LIUQIN_OTA_BLOCK_BYTES, &parsed);
+  }
+  IOFreeData(hdr, LIUQIN_OTA_BLOCK_BYTES);
+  int n;
+  if (staged) {
+    n = snprintf(text, sizeof text, "ready=1 blocks=%llu staged=1 version=%s size=%llu",
+                 (unsigned long long)total_blocks, parsed.version[0] ? parsed.version : "local",
+                 (unsigned long long)parsed.image_size);
+  } else {
+    n = snprintf(text, sizeof text, "ready=1 blocks=%llu staged=0", (unsigned long long)total_blocks);
+  }
+  return SYSCTL_OUT(req, text, (size_t)(n > 0 ? n : 0) + 1);
+}
+
+static int unixnu_ota_stage SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!req->newptr) return EINVAL;
+  if (kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
+  if (!&native_ufs_ota_open || !&native_ufs_ota_write || !&native_ufs_ota_sync) return ENODEV;
+  const size_t max_len = sizeof(struct liuqin_ota_req) + (size_t)LIUQIN_OTA_MAX_CHUNK_BLOCKS * LIUQIN_OTA_BLOCK_BYTES;
+  if (req->newlen < sizeof(struct liuqin_ota_req) || req->newlen > max_len) return EINVAL;
+  uint64_t total_blocks = 0;
+  const char *why = NULL;
+  if (native_ufs_ota_open(&total_blocks, &why) != 1 || total_blocks < 2) return ENODEV;
+  uint8_t *buf = IOMallocData(req->newlen);
+  if (!buf) return ENOMEM;
+  int error = SYSCTL_IN(req, buf, req->newlen);
+  if (!error) {
+    struct liuqin_ota_req cmd;
+    memcpy(&cmd, buf, sizeof cmd);
+    const size_t payload_len = req->newlen - sizeof cmd;
+    const uint8_t *payload = buf + sizeof cmd;
+    if (cmd.reserved != 0) {
+      error = EINVAL;
+    } else if (cmd.op == LIUQIN_OTA_OP_CLEAR) {
+      if (payload_len != 0) {
+        error = EINVAL;
+      } else {
+        uint8_t *zero = IOMallocData(LIUQIN_OTA_BLOCK_BYTES);
+        if (!zero) {
+          error = ENOMEM;
+        } else {
+          memset(zero, 0, LIUQIN_OTA_BLOCK_BYTES);
+          if (native_ufs_ota_write(0, 1, zero) != 1 || native_ufs_ota_sync() != 1) error = EIO;
+          IOFreeData(zero, LIUQIN_OTA_BLOCK_BYTES);
+        }
+      }
+    } else if (cmd.op == LIUQIN_OTA_OP_WRITE) {
+      if (cmd.rel_block < 1u || cmd.block_count < 1u || cmd.block_count > LIUQIN_OTA_MAX_CHUNK_BLOCKS ||
+          (uint64_t)cmd.rel_block + (uint64_t)cmd.block_count > total_blocks ||
+          payload_len != (size_t)cmd.block_count * LIUQIN_OTA_BLOCK_BYTES) {
+        error = EINVAL;
+      } else if (native_ufs_ota_write(cmd.rel_block, cmd.block_count, payload) != 1) {
+        error = EIO;
+      }
+    } else if (cmd.op == LIUQIN_OTA_OP_COMMIT) {
+      if (cmd.rel_block != 0u || cmd.block_count != 1u || payload_len != LIUQIN_OTA_BLOCK_BYTES ||
+          !liuqin_ota_parse_header_block(payload, (total_blocks - 1ull) * LIUQIN_OTA_BLOCK_BYTES, NULL)) {
+        error = EINVAL;
+      } else if (native_ufs_ota_sync() != 1 || native_ufs_ota_write(0, 1, payload) != 1 || native_ufs_ota_sync() != 1) {
+        error = EIO;
+      }
+    } else {
+      error = EINVAL;
+    }
+  }
+  IOFreeData(buf, req->newlen);
+  return error;
+}
+
+static const char d_ota_status[] BDE_DC = "In-OS offline OTA staging region status";
+static const char d_ota_stage[] BDE_DC = "Root-only write channel for the 256 MiB offline OTA staging region";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_ota_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_ota_status, "A",
+            d_ota_status);
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_ota_stage, CTLTYPE_OPAQUE | CTLFLAG_WR | CTLFLAG_LOCKED, NULL, 0, unixnu_ota_stage, "S",
+            d_ota_stage);
+

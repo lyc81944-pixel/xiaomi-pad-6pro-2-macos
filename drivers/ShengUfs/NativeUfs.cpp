@@ -1950,6 +1950,10 @@ constexpr uint64_t kLogReserveBlocks = 8192;
 // part of the log's write window, so the store ends below both.
 constexpr uint64_t kExportBlocks = 65536;
 uint64_t gLogRegionFirst, gLogRegionBlocks;
+// 开机状态离线 OTA 暂存区：位于 1024 MiB 保留区内日志与导出区正下方（[end - 544 MiB, end - 288 MiB)），
+// 固定 256 MiB（65536 个 4 KiB 块），与 Data store、日志区和导出区完全无重叠。
+constexpr uint64_t kOtaRegionBlocks = 65536;
+uint64_t gOtaRegionFirst, gOtaRegionBlocks;
 // The reserve at the end of userdata that the Data store stays clear of: the log and its export region sit inside it (log=1), the rest
 // is unused. log-reserve=<MiB>, default 1024; 0 gives all the room to Data and is only accepted with the log off. The store's place
 // depends on it, so an image keeps one value for its whole life (a different value moves the store: the old one is read as blank).
@@ -2419,6 +2423,71 @@ extern "C" int native_ufs_export_write (uint64_t rel, uint32_t blocks, const voi
     blocks -= chunk;
   }
   return 1;
+}
+
+// ---- 开机状态离线 OTA 暂存窗口（位于 1024 MiB 保留区内 [end - 544 MiB, end - 288 MiB)） ----
+// 幂等打开：已打开时直接返回 1 与块数；与 Data store、诊断日志与导出区严格互斥。
+extern "C" int native_ufs_ota_open (uint64_t *blocks, const char **why)
+{
+  const char *reason = "";
+  int ok = 0;
+  if (gOtaRegionBlocks) {
+    if (blocks) *blocks = gOtaRegionBlocks;
+    if (why) *why = reason;
+    return 1;
+  }
+  if (!gStoreGeometry.valid || !gHost.ready) reason = "no root layout";
+  else {
+    const uint64_t partition = gStoreGeometry.last - gStoreGeometry.first + 1;
+    const uint64_t imageBlocks = (gStoreGeometry.imageBytes + 4095) / 4096;
+    const uint64_t reserve = reserveBlocks ();
+    const uint64_t needed = kLogReserveBlocks + kExportBlocks + kOtaRegionBlocks;
+    if (reserve < needed) reason = "reserve too small for ota";
+    else if (partition <= reserve || partition - reserve < imageBlocks + 1024) reason = "overlaps the root image";
+    else {
+      const uint64_t first = gStoreGeometry.last + 1 - needed;
+      if (!hostOtaOpen (first, kOtaRegionBlocks)) reason = "window refused";
+      else {
+        gOtaRegionFirst = first;
+        gOtaRegionBlocks = kOtaRegionBlocks;
+        if (blocks) *blocks = kOtaRegionBlocks;
+        ok = 1;
+      }
+    }
+  }
+  if (why) *why = reason;
+  return ok;
+}
+
+extern "C" int native_ufs_ota_write (uint64_t rel, uint32_t blocks, const void *src)
+{
+  if (!gOtaRegionBlocks || !src || !blocks || rel >= gOtaRegionBlocks || blocks > gOtaRegionBlocks - rel) return 0;
+  while (blocks) {
+    uint32_t chunk = blocks > kDataMax / 4096 ? static_cast<uint32_t> (kDataMax / 4096) : blocks;
+    if (hostWrite4k (0, gOtaRegionFirst + rel, chunk, src) != kIOReturnSuccess) return 0;
+    src = static_cast<const uint8_t *> (src) + chunk * 4096ULL;
+    rel += chunk;
+    blocks -= chunk;
+  }
+  return 1;
+}
+
+extern "C" int native_ufs_ota_read (uint64_t rel, uint32_t blocks, void *dst)
+{
+  if (!gOtaRegionBlocks || !dst || !blocks || rel >= gOtaRegionBlocks || blocks > gOtaRegionBlocks - rel) return 0;
+  while (blocks) {
+    uint32_t chunk = blocks > kDataMax / 4096 ? static_cast<uint32_t> (kDataMax / 4096) : blocks;
+    if (hostRead4k (0, gOtaRegionFirst + rel, chunk, dst) != kIOReturnSuccess) return 0;
+    dst = static_cast<uint8_t *> (dst) + chunk * 4096ULL;
+    rel += chunk;
+    blocks -= chunk;
+  }
+  return 1;
+}
+
+extern "C" int native_ufs_ota_sync (void)
+{
+  return gOtaRegionBlocks && hostSyncCache () == kIOReturnSuccess;
 }
 
 // ---- UniPro attributes (read only) --------------------------------------------------------------------------------

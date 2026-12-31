@@ -29,6 +29,7 @@ import apple  # noqa: E402
 import bootimage  # noqa: E402
 import disk  # noqa: E402
 import net  # noqa: E402
+import ota_stage  # noqa: E402
 import payload  # noqa: E402
 import seed  # noqa: E402
 import start_image  # noqa: E402
@@ -210,6 +211,17 @@ class Tablet:
         with open(self.nodes['userdata'][0], 'rb') as part:
             return part.read(8) == b'SHNGROOT'
 
+    def ota_device(self):
+        """返回包含 macOS 末尾 1024 MiB 保留区（及 OTA 暂存区）的块设备路径；不存在时返回 None。"""
+        if self.storage.macos:
+            try:
+                return self.macos_device
+            except Refused:
+                return None
+        if self.macos_in_userdata():
+            return self.nodes['userdata'][0]
+        return None
+
 
 def writable(device, on):
     if str(device).startswith('/dev/') and shutil.which('blockdev'):
@@ -292,7 +304,14 @@ class Installer:
                               text='清空平板，重新分配安卓和 macOS 的空间。' if installed or unfinished is not None else
                               '从苹果的服务器下载约 14 GB，需要 Wi-Fi。安卓里的数据会清空。'))
         else:
-            items.append(dict(id='online', kind='main', title='检查更新', text='联网看看有没有新版本，有就下载并更新。你的文件、软件和设置都保留。'))
+            staged = self.staged_info()
+            if staged:
+                ver = staged['version']
+                items.append(dict(id='staged', kind='main',
+                                  title=f'安装已下载的更新 {ver}' if ver else '安装已下载的更新',
+                                  text=f'已在 macOS 中提前下载好（{staged["size"] / 1e6:.0f} MB），无需连接 GitHub。你的文件、软件和设置都保留。'))
+            items.append(dict(id='online', kind='plain' if staged else 'main', title='检查更新',
+                              text='联网看看有没有新版本，有就下载并更新。你的文件、软件和设置都保留。'))
         if present.android and (storage.macos or present.macos):
             items.append(dict(id='android', kind='danger', title='恢复安卓', text='删除 macOS 和它的全部文件，把空间都还给安卓。安卓也会像新的一样重新开始。'))
         items.append(dict(id='proxy', title='设置 HTTP 代理', text=net.proxy() or '连 GitHub 慢时可填 主机:端口，如 192.168.1.10:7890'))
@@ -300,8 +319,8 @@ class Installer:
         text = 'macOS 和安卓都在这台平板上。' if installed and present.android else 'macOS 已经装在这台平板上。' if installed else \
             '平板的存储会分成两份，安卓和 macOS 各用一份，每次开机都可以选进哪个。'
         choice = self.ui.choose('你想做什么？', text, items, note=f'安装程序 {pack.version if pack else present.about.get("version", "")}')
-        {'update': self.update, 'continue': self.go_on, 'install': self.install, 'online': self.newer,
-         'android': self.android, 'proxy': self.proxy, 'power': self.power}[choice]()
+        {'update': self.update, 'continue': self.go_on, 'install': self.install, 'staged': self.apply_staged,
+         'online': lambda: self.newer(allow_staged=False), 'android': self.android, 'proxy': self.proxy, 'power': self.power}[choice]()
 
     def asked(self):
         """What wished() says, without the first page."""
@@ -619,9 +638,47 @@ class Installer:
         with open(self.tablet.nodes[self.tablet.slot][0], 'rb') as boot:
             return boot.read()
 
+    # ---- staged offline OTA (prepared inside macOS via liuqin-update)
+
+    def staged_info(self):
+        device = self.tablet.ota_device()
+        return ota_stage.probe(device) if device else None
+
+    def apply_staged(self, info=None):
+        """离线读取、校验并启动 macOS 端提前暂存到保留区的 installer.img（自动清零头部防死循环）。"""
+        device = self.tablet.ota_device()
+        if not device:
+            return False
+        info = info or ota_stage.probe(device)
+        if not info:
+            return False
+        writable(device, True)
+        ver = info['version']
+        work = Work(self.ui, f'正在准备已下载的更新 {ver}' if ver else '正在准备已下载的更新',
+                    ['读取并校验本机暂存更新包'], [1], None, None, '正在离线校验，请勿关机。')
+        work.next()
+        path = Path('/run/installer.img')
+        try:
+            extracted = ota_stage.extract(device, path, lambda done, total: work.report(done, total, unit='bytes'))
+        except (ValueError, OSError) as error:
+            print('staged ota:', type(error).__name__, error, flush=True)
+            self.message('本机暂存更新包无效',
+                         f'已自动清除损坏的暂存包，避免重复启动失败。\n你可以重新联网检查更新，或回到 macOS 重新运行 sudo liuqin-update。\n\n{error}',
+                         back=True)
+            return False
+        if not extracted:
+            return False
+        self.run(path)
+        return True
+
     # ---- a newer installer from the internet
 
-    def newer(self):
+    def newer(self, allow_staged=True):
+        if allow_staged:
+            staged = self.staged_info()
+            if staged:
+                if self.apply_staged(staged):
+                    return
         self.network()
         have = self.tablet.present.about.get('version') or '0'
         while True:
@@ -636,7 +693,7 @@ class Installer:
                 if isinstance(error, urllib.error.HTTPError) and error.code == 404:
                     self.message('没有找到新版本', '项目的发布页现在打不开，或者还没有发布过。', back=True)
                     return
-            choice = self.ui.choose('检查更新没有成功', '连不上 GitHub。换个网络，或者填一个 HTTP 代理再试。\n也可以在电脑上下载新的 installer.img，用 fastboot 启动它来更新。',
+            choice = self.ui.choose('检查更新没有成功', '连不上 GitHub。换个网络，或者填一个 HTTP 代理再试。\n也可以回 macOS 用终端运行 sudo liuqin-update（自动走系统代理）下载，或用电脑 fastboot 启动 installer.img。',
                                     [dict(id='again', kind='main', title='再试一次'), dict(id='network', title='换一个网络'),
                                      dict(id='proxy', title='填写 HTTP 代理', text=net.proxy())], back=True)
             if choice == 'proxy':

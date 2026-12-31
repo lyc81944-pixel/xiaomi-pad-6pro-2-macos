@@ -62,7 +62,7 @@ extern "C" {
 void ufs_test_reset(Callback cb, uint64_t physical) {
   callback=cb; memset(memory,0,sizeof(memory));
   gHost={memory,physical,true,false,0,nullptr}; gRootDiagnostic=UfsRootDiagnostics{};
-  gStoreOpen=gLogOpen=false; gStoreFirst=gStoreBlocks=gLogFirst=gLogBlocks=0;
+  gStoreOpen=gLogOpen=gOtaOpen=false; gStoreFirst=gStoreBlocks=gLogFirst=gLogBlocks=gOtaFirst=gOtaBlocks=0;
   hostSlotGeometryRegionA(kRegionSlots); hostSlotsInit(kRegionSlots,nullptr); gHostPanic=false; gOutstanding=0;
   gUfsCoherent=false; gRpmbState=0;
 }
@@ -90,6 +90,8 @@ uint32_t ufs_test_read(uint8_t lun,uint64_t lba,uint32_t blocks,void *out) { ret
 uint32_t ufs_test_read_runs(uint8_t lun,const UfsReadRun *runs,unsigned count) { return hostReadRuns(lun,runs,count); }
 uint32_t ufs_test_store_open(uint64_t first,uint64_t blocks) { return hostStoreOpen(first,blocks) ? 1 : 0; }
 uint32_t ufs_test_log_open(uint64_t first,uint64_t blocks) { return hostLogOpen(first,blocks) ? 1 : 0; }
+uint32_t ufs_test_ota_open(uint64_t first,uint64_t blocks) { return hostOtaOpen(first,blocks) ? 1 : 0; }
+bool ufs_test_in_window(uint64_t lba,uint32_t blocks) { return hostInWindow(lba,blocks); }
 uint32_t ufs_test_write(uint8_t lun,uint64_t lba,uint32_t blocks,const void *src) { return hostWrite4k(lun,lba,blocks,src); }
 uint32_t ufs_test_sync() { return hostSyncCache(); }
 uint32_t ufs_test_nop() {

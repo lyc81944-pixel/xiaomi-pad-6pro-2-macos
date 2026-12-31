@@ -180,9 +180,11 @@ def verify_output(output_img: Path, expected_front_sha: str, expected_version: s
         payload_py = (opt_dir / 'installer/tablet/payload.py').read_text()
         if 'kernel_args_override' not in bootimage_py or 'with_kernel_args' not in payload_py:
             raise SystemExit('kernel_args_override support missing from installer/tablet inside installer.img')
+        if not (opt_dir / 'installer/tablet/ota_stage.py').is_file() or 'apply_staged' not in setup_py:
+            raise SystemExit('offline OTA staging support missing from installer/tablet inside installer.img')
         print(f'VERIFY PASS: version={info["version"]}, front.bin={actual_front_sha[:16]}..., '
               f'payload.zst={actual_payload_zst_sha[:16]}..., overrides={expected_overrides}, '
-              f'8GB setup.py & custom OTA verified')
+              f'8GB setup.py, offline OTA & custom repo verified')
 
 
 def main():

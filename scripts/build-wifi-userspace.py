@@ -82,11 +82,23 @@ system_disable_script = (
     + '; if [ ! -f /var/db/.liuqin-spotlight-off ]; then '
     + '/usr/bin/mdutil -a -i off >/dev/null 2>&1 || true; '
     + '/usr/bin/touch /var/db/.liuqin-spotlight-off >/dev/null 2>&1 || true; fi'
+    + '; /bin/mkdir -p /usr/local/bin >/dev/null 2>&1 || true'
+    + '; /bin/ln -sf /private/var/ngpu/bin/liuqin-update /usr/local/bin/liuqin-update >/dev/null 2>&1 || true'
 )
 quiet = {'Label': 'org.unixnu.disabled-jobs',
          'ProgramArguments': ['/bin/sh', '-c', system_disable_script],
          'RunAtLoad': True, 'UserName': 'root'}
 (out / 'daemons/LaunchDaemons/org.unixnu.disabled-jobs.plist').write_bytes(plistlib.dumps(quiet))
+# 编译并签名原生 arm64e 开机离线 OTA 工具 liuqin-update，放进 /private/var/ngpu/bin/ 并纳入 trust cache。
+ota_source = Path(__file__).resolve().parents[1] / 'userland/ota/liuqin-update.m'
+ota_binary = out / 'bin/liuqin-update'
+subprocess.run(['xcrun', '--sdk', 'macosx', 'clang', '-target', 'arm64e-apple-macos27.0',
+                '-Wall', '-Wextra', '-Werror', '-O2', '-fobjc-arc', '-fblocks', '-Wl,-fatal_warnings',
+                ota_source, '-framework', 'Foundation', '-framework', 'IOKit', '-o', ota_binary], check=True)
+ota_binary.chmod(0o755)
+subprocess.run(['codesign', '--force', '--sign', '-', '--pagesize', args.page_size,
+                '--identifier', 'org.unixnu.liuqin.update', '--entitlements', entitlements, ota_binary], check=True)
+subprocess.run(['codesign', '--verify', '--strict', ota_binary], check=True)
 # 8 GB 内存与 GPU 减负（用户登录会话）：禁用无 ANE 支持的 Apple Intelligence/Siri、媒体/照片后台分析、
 # Spotlight 知识图谱及遥测代理；首次默认开启“降低透明度”以大幅降低 120 Hz 下 WindowServer 高斯模糊 GPU 负载
 # （通过 ~/.config/liuqin-8gb-tune-v1 标记保证用户日后在系统设置中手动改回时不会被覆盖，且不删除任何本机应用）。

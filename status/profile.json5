@@ -46,8 +46,8 @@
       { id: "fastboot", label: "Fastboot", symbol: "wrench.and.screwdriver" },
       // No button of its own: the window that shows what is new has one.
       { id: "update", label: { en: "Update", "zh-Hans": "更新" }, button: false,
-        update: { en: "The tablet restarts into the installer, which looks for the new version. Join a Wi-Fi network there, then tap “下载并更新”. Your files, apps and settings stay.",
-                  "zh-Hans": "平板会重启，直接打开安装程序。在那里连上 Wi‑Fi，再点“下载并更新”。你的文件、软件和设置都保留。" } },
+        update: { en: "Tip: run “sudo liuqin-update” in Terminal first to download via your current macOS proxy and reboot directly into offline update. Or restart now to check online in the installer. Your files, apps and settings stay.",
+                  "zh-Hans": "推荐先在终端运行 “sudo liuqin-update”（自动走当前系统代理下载暂存并重启离线更新）；也可以现在直接重启进入安装程序连 Wi‑Fi 更新。你的文件、软件和设置都保留。" } },
     ],
   },
 }
