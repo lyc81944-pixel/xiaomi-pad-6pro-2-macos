@@ -659,6 +659,12 @@ static uint32_t user_inputs()
            ((&native_keyboard_input_count != nullptr) ? native_keyboard_input_count : 0);
 }
 
+static IOLock *gDcvsLock = nullptr;
+static volatile uint32_t gGpuSleeping = 0;
+static unsigned gDcvsCur = PongAdrenoPowerLevelCount;
+static uint32_t gDcvsMhz[PongAdrenoPowerLevelCount + 1];
+static volatile bool gDcvsReady = false;
+
 static void gpu_dcvs_loop(void *, wait_result_t)
 {
     thread_set_thread_name(current_thread(), "liuqin-gpu-dcvs");
@@ -682,13 +688,13 @@ static void gpu_dcvs_loop(void *, wait_result_t)
     /* 唤醒提频保持 150 ms，覆盖 120 Hz 窗口切换启动阶段 */
     nanoseconds_to_absolutetime(150000000ull, &wake_abs);
 
-    uint32_t mhz[PongAdrenoPowerLevelCount + 1] = {}; // by level, 1 the lowest
-    for (unsigned l = 1; l <= PongAdrenoPowerLevelCount; ++l) mhz[l] = PongAdrenoPowerLevels[PongAdrenoPowerLevelCount - l].hz / 1000000u;
+    for (unsigned l = 1; l <= PongAdrenoPowerLevelCount; ++l) gDcvsMhz[l] = PongAdrenoPowerLevels[PongAdrenoPowerLevelCount - l].hz / 1000000u;
     struct lq_gpu_load load = {};
-    unsigned cur = PongAdrenoPowerLevelCount; // started at top (level 13 = 900 MHz)
+    gDcvsCur = PongAdrenoPowerLevelCount; // started at top (level 13 = 900 MHz)
     native_gpu_dcvs[0] = 1;
-    native_gpu_dcvs[1] = cur;
-    native_gpu_dcvs[6] = mhz[PongAdrenoPowerLevelCount];
+    native_gpu_dcvs[1] = gDcvsCur;
+    native_gpu_dcvs[6] = gDcvsMhz[PongAdrenoPowerLevelCount];
+    __atomic_store_n(&gDcvsReady, true, __ATOMIC_RELEASE);
 
     uint64_t last_busy = gmu_busy_ticks();
     uint64_t last_t = mach_absolute_time();
@@ -701,8 +707,8 @@ static void gpu_dcvs_loop(void *, wait_result_t)
     bool was_off = false;
 
     for (;;) {
-        /* 亮屏 8 ms 对齐 120 Hz 帧周期，息屏 64 ms 降低后台唤醒功耗 */
-        IOSleep(was_off ? 64 : 8);
+        /* 亮屏 8 ms 对齐 120 Hz 帧周期，息屏/睡眠 250 ms 降低后台唤醒功耗 */
+        IOSleep(was_off ? 250 : 8);
         const uint64_t busy = gmu_busy_ticks();
         const uint64_t t = mach_absolute_time();
         uint64_t ns = 0;
@@ -713,15 +719,20 @@ static void gpu_dcvs_loop(void *, wait_result_t)
         last_t = t;
         if (!ns) continue;
 
-        win_busy += busy_ns;
-        win_ns += ns;
-        win_mhz += ns * mhz[cur];
-
         const bool screen_off = (&native_backlight_stats != nullptr) &&
                                 (native_backlight_stats[0] >= 3) &&
                                 (native_backlight_stats[2] == 0);
-        was_off = screen_off;
-        const uint32_t cur_mhz = mhz[cur];
+        const bool sleeping = __atomic_load_n(&gGpuSleeping, __ATOMIC_ACQUIRE) != 0;
+        const bool low_power = screen_off || sleeping;
+        was_off = low_power;
+
+        if (gDcvsLock) IOLockLock(gDcvsLock);
+        unsigned cur = gDcvsCur;
+        win_busy += busy_ns;
+        win_ns += ns;
+        win_mhz += ns * gDcvsMhz[cur];
+
+        const uint32_t cur_mhz = gDcvsMhz[cur];
         const uint64_t cur_submits = __atomic_load_n(&native_liuqin_gpu_submits, __ATOMIC_RELAXED);
         const uint32_t cur_swaps = (&native_legacy_swapstat != nullptr) ? native_legacy_swapstat[0] : 0;
         const bool new_work = (cur_submits != last_submits) || (cur_swaps != last_swaps);
@@ -731,14 +742,14 @@ static void gpu_dcvs_loop(void *, wait_result_t)
                             (rd(windows[PongGpuCore], 0x2018u) != rd(windows[PongGpuCore], 0x201cu));
 
         unsigned want = cur;
-        if (screen_off) {
-            // Drop to absolute lowest OPP (220 MHz, bus 5) immediately while display is off.
+        if (low_power) {
+            // Drop to absolute lowest OPP (220 MHz, bus 5) immediately while display is off or system sleeps.
             want = 1;
             idle = true;
             load = {};
         } else {
             bool rested = false;
-            want = lq_gpu_level_next(&load, mhz, PongAdrenoPowerLevelCount, floor, cur, busy_ns, ns);
+            want = lq_gpu_level_next(&load, gDcvsMhz, PongAdrenoPowerLevelCount, floor, cur, busy_ns, ns);
             if (!active) {
                 uint64_t quiet = 0;
                 absolutetime_to_nanoseconds(t - idle_since, &quiet);
@@ -763,10 +774,10 @@ static void gpu_dcvs_loop(void *, wait_result_t)
             uint64_t least = 0;
             if (t < touch_end) least = LQ_GPU_INPUT_MHZ;
             else if (t < wake_end) least = cur_mhz * 2u > 645u ? cur_mhz * 2u : 645u;
-            const unsigned least_level = lq_gpu_level_for(mhz, PongAdrenoPowerLevelCount, least);
+            const unsigned least_level = lq_gpu_level_for(gDcvsMhz, PongAdrenoPowerLevelCount, least);
             if (want < least_level) want = least_level;
             if (want < floor) want = floor;
-            const unsigned top = &native_heat_limit_pm ? heat_limit_top(mhz, 1, PongAdrenoPowerLevelCount, native_heat_limit_pm[3])
+            const unsigned top = &native_heat_limit_pm ? heat_limit_top(gDcvsMhz, 1, PongAdrenoPowerLevelCount, native_heat_limit_pm[3])
                                                        : PongAdrenoPowerLevelCount;
             if (want > top) want = top;
         }
@@ -774,14 +785,15 @@ static void gpu_dcvs_loop(void *, wait_result_t)
         if (want != cur) {
             const unsigned bus = PongAdrenoPowerLevels[PongAdrenoPowerLevelCount - want].bus;
             if (PongAdrenoGmuVotePerfLevel(&gmu, want, bus) == PongGpuSuccess) {
-                cur = want;
+                cur = gDcvsCur = want;
                 native_gpu_dcvs[1] = cur;
                 native_gpu_dcvs[2] = native_gpu_dcvs[2] + 1;
-                native_liuqin_gpu_stats[4] = mhz[cur];
+                native_liuqin_gpu_stats[4] = gDcvsMhz[cur];
             } else {
                 native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1;
             }
         }
+        if (gDcvsLock) IOLockUnlock(gDcvsLock);
         if (win_ns >= 2000000000ull) {
             native_gpu_dcvs[4] = uint32_t((win_busy * 100ull) / win_ns);
             native_gpu_dcvs[5] = uint32_t(win_mhz / win_ns);
@@ -796,6 +808,7 @@ static void start_gpu_dcvs()
 {
     unsigned enabled = 0;
     if (!PE_parse_boot_argn("gpu-dcvs", &enabled, sizeof(enabled)) || !enabled) return;
+    if (!gDcvsLock) gDcvsLock = IOLockAlloc();
     thread_t t = THREAD_NULL;
     if (kernel_thread_start(gpu_dcvs_loop, nullptr, &t) == KERN_SUCCESS)
         thread_deallocate(t);
@@ -823,4 +836,24 @@ extern "C" void liuqin_adreno_start_optional(void)
         return;
     }
     thread_deallocate(thread);
+}
+
+// 供 LiuqinSleep.cpp 在系统进入 platform-sleep 前同步将 GPU 投票至最低 OPP（Level 1 = 220 MHz, bus 5）。
+extern "C" void liuqin_gpu_sleep(int sleeping)
+{
+    __atomic_store_n(&gGpuSleeping, sleeping ? 1u : 0u, __ATOMIC_RELEASE);
+    if (!sleeping || !__atomic_load_n(&gDcvsReady, __ATOMIC_ACQUIRE) || !gDcvsLock) return;
+    IOLockLock(gDcvsLock);
+    if (gDcvsCur != 1u) {
+        const unsigned bus = PongAdrenoPowerLevels[PongAdrenoPowerLevelCount - 1u].bus;
+        if (PongAdrenoGmuVotePerfLevel(&gmu, 1u, bus) == PongGpuSuccess) {
+            gDcvsCur = 1u;
+            native_gpu_dcvs[1] = 1u;
+            native_gpu_dcvs[2] = native_gpu_dcvs[2] + 1u;
+            native_liuqin_gpu_stats[4] = gDcvsMhz[1];
+        } else {
+            native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1u;
+        }
+    }
+    IOLockUnlock(gDcvsLock);
 }

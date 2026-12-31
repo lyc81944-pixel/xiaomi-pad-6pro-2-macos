@@ -62,6 +62,10 @@ int main(void) {
     bool was_closed = false;
     for (unsigned i = 0; i < 5; ++i) check(!lq_sleep_lid_wakes(false, &was_closed), "an open lid that did not move wakes nothing");
     check(!lq_sleep_lid_wakes(true, &was_closed) && was_closed, "closing it wakes nothing");
+    check(lq_sleep_mean_ma(4720000, 80000, 8400ull * 3600) == 552, "4640 mAh in 8.4 hours are 552 mA");
+    check(lq_sleep_mean_ma(988000, 1988000, 1800000) == -2000 && !lq_sleep_mean_ma(2, 1, 0), "charged while asleep, and no time at all");
+    check(lq_ktz8866_bl_en_value(0x7fu, 0) == 0x3fu && lq_ktz8866_bl_en_value(0x7fu, 1) == 0x7fu,
+          "KTZ8866 BL_EN toggles only BIT(6) while preserving LED sink bits");
     check(lq_sleep_lid_wakes(false, &was_closed), "opening it then does");
     was_closed = true;
     check(lq_sleep_lid_wakes(false, &was_closed), "closed as the wait began: opening it wakes");

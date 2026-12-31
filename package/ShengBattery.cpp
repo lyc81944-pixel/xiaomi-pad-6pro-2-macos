@@ -328,6 +328,8 @@ class ShengBattery : public IOPMPowerSource {
         if (s.external_known) {
             setExternalConnected(view.external);
             setExternalChargeCapable(s.external);
+            // arm64 下 powerd 读取 AppleRawExternalConnected 判断充电时百分比是否允许上升。
+            flag("AppleRawExternalConnected", s.external);
         }
         if (s.external_known && s.status_known) setIsCharging(view.charging);
         setAtWarnLevel(view.warn);

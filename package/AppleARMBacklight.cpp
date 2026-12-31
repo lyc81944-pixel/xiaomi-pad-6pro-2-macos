@@ -43,6 +43,9 @@ extern "C" {extern volatile int32_t native_backlight_stats[16];}
 // The last brightness asked for: [0] level, [1] fade in milliseconds; [2] request timer runs, [3] fades begun from a request; [4] interrupts
 // with no status bit set, [5] the last status an interrupt saw.
 extern "C" {volatile int32_t native_backlight_request[6];}
+// KTZ8866 BL_EN (寄存器 0x08 bit 6) 升压门控统计，供 BootDiagExport.c 输出 [backlight bl_en]：
+// [0] 门控是否启用, [1] 引擎 a 初始 0x08, [2] 引擎 b 初始 0x08, [3] 关断次数, [4] 重启次数, [5] 控制位掩码 (0x40)。
+extern "C" {volatile uint32_t native_backlight_bl_en[6];}
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 // The frames the display shows (GopFramebuffer NativeLegacyDisplay.cpp): [7] copies, [9] flips, [10] latches.
 extern "C" volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
@@ -162,9 +165,18 @@ void seIrq(void *context) {
 
 class ShengBacklight : public IOService {
     OSDeclareDefaultStructors(ShengBacklight)
-    // What one engine is doing: reading the mapping and the level at start, then writing LSB and MSB of the newest level asked for.
-    enum Step : uint8_t {StepNone, StepReadCfg, StepReadLsb, StepReadMsb, StepWriteLsb, StepWriteMsb};
-    struct Engine {GeniI2c bus; Step step; bool started, usable; uint8_t lsb; int32_t written; uint32_t sending; uint64_t deadline;};
+    // What one engine is doing: reading the mapping, BL_EN and level at start, then writing BL_EN/LSB/MSB for the newest level asked for.
+    enum Step : uint8_t {StepNone, StepReadCfg, StepReadBlEn, StepReadLsb, StepReadMsb, StepWriteBlOn, StepWriteLsb, StepWriteMsb, StepWriteBlOff};
+    struct Engine {
+        GeniI2c bus;
+        Step step;
+        bool started, usable, blEnReady, blEnOff;
+        uint8_t lsb, blEnOffFails, blEnOnFails;
+        int16_t blEnInit;
+        int32_t written;
+        uint32_t sending;
+        uint64_t deadline;
+    };
     Engine engine[2] = {};
     IOWorkLoop *loop = nullptr;
     IOTimerEventSource *fade = nullptr, *tick = nullptr, *attachTimer = nullptr, *request = nullptr, *lid = nullptr, *wake = nullptr;
@@ -174,7 +186,7 @@ class ShengBacklight : public IOService {
     uint32_t asked = kMaxLevel;   // the level of the last request taken
     int32_t cfg1 = -1;
     uint64_t start = 0, period = 0, darkSince = 0;
-    bool irqMode = false, published = false, darkWatch = false;
+    bool irqMode = false, published = false, darkWatch = false, blEnGate = true;
 
     static uint64_t now() {return mach_absolute_time();}
     static uint64_t after(uint32_t ms) {uint64_t delta = 0; nanoseconds_to_absolutetime((uint64_t)ms * NSEC_PER_MSEC, &delta); return now() + delta;}
@@ -184,9 +196,30 @@ class ShengBacklight : public IOService {
         Engine &e = engine[i];
         if (!e.usable || geni_i2c_busy(&e.bus)) return;
         int rc = 0;
-        if (!e.started) {e.step = StepReadCfg; rc = geni_i2c_start_read(&e.bus, kBlCfg1);}
-        else if (e.written != (int32_t)target) {e.sending = target; e.step = StepWriteLsb; rc = geni_i2c_start_write(&e.bus, kBrtLsb, (uint8_t)(target & 7));}
-        else {e.step = StepNone; return;}
+        if (!e.started) {
+            e.step = StepReadCfg;
+            rc = geni_i2c_start_read(&e.bus, kBlCfg1);
+        } else if (target > 0 && e.blEnReady && e.blEnOff && e.blEnOnFails < 3) {
+            // 亮屏时先打开 KTZ8866 WLED 升压 (0x08 bit 6)，再写亮度值
+            e.blEnOffFails = 0;
+            e.sending = target;
+            e.step = StepWriteBlOn;
+            rc = geni_i2c_start_write(&e.bus, LQ_KTZ8866_REG_BL_EN, lq_ktz8866_bl_en_value((uint8_t)e.blEnInit, 1));
+        } else if (e.written != (int32_t)target) {
+            if (target > 0) e.blEnOffFails = 0;
+            else e.blEnOnFails = 0;
+            e.sending = target;
+            e.step = StepWriteLsb;
+            rc = geni_i2c_start_write(&e.bus, kBrtLsb, (uint8_t)(target & 7));
+        } else if (target == 0 && e.blEnReady && !e.blEnOff && e.blEnOffFails < 3) {
+            // 亮度已写为 0 后，安全关断 KTZ8866 WLED 升压（不触碰 0x09 面板偏置）
+            e.blEnOnFails = 0;
+            e.step = StepWriteBlOff;
+            rc = geni_i2c_start_write(&e.bus, LQ_KTZ8866_REG_BL_EN, lq_ktz8866_bl_en_value((uint8_t)e.blEnInit, 0));
+        } else {
+            e.step = StepNone;
+            return;
+        }
         if (rc) {e.step = StepNone; return;}
         e.deadline = after(kStepDeadlineMs);
     }
@@ -207,6 +240,22 @@ class ShengBacklight : public IOService {
         switch (e.step) {
         case StepReadCfg:
             if (ok) {cfg1 = e.bus.data; __atomic_store_n(&gLinearMap, (e.bus.data & kBledMapLinear) ? 1u : 0u, __ATOMIC_RELEASE);}
+            rc = geni_i2c_start_read(&e.bus, LQ_KTZ8866_REG_BL_EN); e.step = StepReadBlEn;
+            if (rc) {e.started = true; e.written = -1; native_backlight_stats[3 + i] = -1;}
+            break;
+        case StepReadBlEn:
+            if (ok) {
+                e.blEnInit = (int16_t)e.bus.data;
+                native_backlight_bl_en[1 + i] = e.bus.data;
+                if (blEnGate && (e.bus.data & LQ_KTZ8866_BL_EN_BIT)) {
+                    e.blEnReady = true;
+                    e.blEnOff = false;
+                    native_backlight_bl_en[0] = 1;
+                    native_backlight_bl_en[5] = LQ_KTZ8866_BL_EN_BIT;
+                }
+            } else {
+                e.blEnInit = -1;
+            }
             rc = geni_i2c_start_read(&e.bus, kBrtLsb); e.step = StepReadLsb;
             if (rc) {e.started = true; e.written = -1; native_backlight_stats[3 + i] = -1;}
             break;
@@ -219,6 +268,19 @@ class ShengBacklight : public IOService {
             e.written = ok ? (int32_t)(((uint32_t)e.bus.data << 3) | (e.lsb & 7)) : -1;
             native_backlight_stats[3 + i] = e.written;
             break;
+        case StepWriteBlOn:
+            if (ok) {
+                e.blEnOff = false;
+                e.blEnOnFails = 0;
+                native_backlight_bl_en[4] = native_backlight_bl_en[4] + 1;
+            } else if (e.blEnOnFails < 3) {
+                ++e.blEnOnFails;
+            }
+            // 无论 BL_EN 写成功与否，都继续同步目标亮度，确保唤醒时背光可恢复
+            e.sending = target;
+            rc = geni_i2c_start_write(&e.bus, kBrtLsb, (uint8_t)(e.sending & 7));
+            e.step = StepWriteLsb;
+            break;
         case StepWriteLsb:
             if (ok) {rc = geni_i2c_start_write(&e.bus, kBrtMsb, (uint8_t)((e.sending >> 3) & 0xff)); e.step = StepWriteMsb; break;}
             e.written = (int32_t)e.sending;  // given up: written again with the next level asked for
@@ -226,6 +288,20 @@ class ShengBacklight : public IOService {
         case StepWriteMsb:
             e.written = (int32_t)e.sending;
             if (ok) native_backlight_stats[2] = (int32_t)e.sending;
+            if (ok && e.sending == 0 && target == 0 && e.blEnReady && !e.blEnOff && e.blEnOffFails < 3) {
+                rc = geni_i2c_start_write(&e.bus, LQ_KTZ8866_REG_BL_EN, lq_ktz8866_bl_en_value((uint8_t)e.blEnInit, 0));
+                e.step = StepWriteBlOff;
+                break;
+            }
+            break;
+        case StepWriteBlOff:
+            if (ok) {
+                e.blEnOff = true;
+                e.blEnOffFails = 0;
+                native_backlight_bl_en[3] = native_backlight_bl_en[3] + 1;
+            } else if (e.blEnOffFails < 3) {
+                ++e.blEnOffFails;
+            }
             break;
         default:
             break;
@@ -583,15 +659,19 @@ class ShengBacklight : public IOService {
         publish(level);
         registerService();
         native_backlight_stats[0] = impersonated ? 4 : 3;
-        IOLog("liuqin backlight: published st=%d lvl=%u read=%d cfg=0x%x err=%d map=%s (0x%x)\n",
+        IOLog("liuqin backlight: published st=%d lvl=%u read=%d cfg=0x%x err=%d map=%s (0x%x) bl_en=0x%x(gate=%u)\n",
               native_backlight_stats[0], level, native_backlight_stats[3],
               (unsigned)native_backlight_stats[7], native_backlight_stats[9],
-              cfg1 < 0 ? "unread" : (cfg1 & kBledMapLinear) ? "linear" : "exponential", (unsigned)cfg1);
+              cfg1 < 0 ? "unread" : (cfg1 & kBledMapLinear) ? "linear" : "exponential", (unsigned)cfg1,
+              (unsigned)native_backlight_bl_en[1], (unsigned)native_backlight_bl_en[0]);
         // A lid closed before the service was up: the panel goes dark now, with the level read kept as the one shown.
         if (__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE)) setLevel(level);
     }
 public:
     bool startBacklight(const bool usable[2]) {
+        uint32_t blEnArg = 1;
+        PE_parse_boot_argn("backlight-bl-en", &blEnArg, sizeof blEnArg);
+        blEnGate = (blEnArg != 0);
         loop = IOWorkLoop::workLoop();
         fade = IOTimerEventSource::timerEventSource(this, &ShengBacklight::fadeStep);
         tick = IOTimerEventSource::timerEventSource(this, &ShengBacklight::tickFired);
@@ -618,6 +698,7 @@ public:
             }
             native_backlight_stats[7 + i] = (int32_t)config;
             engine[i].started = !engine[i].usable;
+            engine[i].blEnInit = -1;
             engine[i].written = -1;
             if (!engine[i].usable) native_backlight_stats[3 + i] = -1;
         }

@@ -63,4 +63,13 @@ static inline bool lid_backlight_wake_ready(bool counted, uint32_t frames_at_wak
     return (uint32_t)(frames_now - frames_at_wake) >= LID_BACKLIGHT_WAKE_FRAMES || ms_since_wake >= LID_BACKLIGHT_WAKE_TIMEOUT_MS;
 }
 
+// KTZ8866 WLED 升压与背光使能寄存器 (0x08) BIT(6)；绝不触碰 0x09 (LCD_BIAS_CFG1 ±5.8V 面板偏置)。
+#define LQ_KTZ8866_REG_BL_EN 0x08u
+#define LQ_KTZ8866_BL_EN_BIT 0x40u
+static inline uint8_t lq_ktz8866_bl_en_value(uint8_t initial_reg, int enable)
+{
+    return enable ? (uint8_t)(initial_reg | LQ_KTZ8866_BL_EN_BIT)
+                  : (uint8_t)(initial_reg & (uint8_t)(~LQ_KTZ8866_BL_EN_BIT));
+}
+
 #endif

@@ -192,6 +192,27 @@ airdrop = {'Label': 'org.unixnu.airdrop-codes', 'ProgramArguments': [
                '/bin/sh', '-c', f'/usr/bin/defaults read {codes} >/dev/null 2>&1 || /usr/bin/defaults write {codes} -bool false'],
            'RunAtLoad': True, 'UserName': 'root'}
 (out / 'daemons/LaunchDaemons/org.unixnu.airdrop-codes.plist').write_bytes(plistlib.dumps(airdrop))
+# 首次开机自动调优 pmset 省电策略（关闭 powernap/tcpkeepalive 等导致的频繁暗唤醒），使用标记文件避免覆盖用户后续自定义。
+power_tune_script = (
+    'marker="/Library/Preferences/.liuqin-power-tune-v1"; '
+    '[ -f "$marker" ] && exit 0; '
+    'for _ in 1 2 3; do '
+    '/usr/bin/pmset -a powernap 0 tcpkeepalive 0 womp 0 proximitywake 0 ttyskeepawake 0 >/dev/null 2>&1 && '
+    '/usr/bin/pmset -b displaysleep 3 sleep 3 >/dev/null 2>&1 && '
+    '/usr/bin/pmset -c displaysleep 10 sleep 15 >/dev/null 2>&1 && '
+    '/usr/bin/touch "$marker" >/dev/null 2>&1 && exit 0; '
+    '/bin/sleep 2; '
+    'done; exit 0'
+)
+power_tune = {
+    'Label': 'org.unixnu.liuqin-power-tune',
+    'ProgramArguments': ['/bin/sh', '-c', power_tune_script],
+    'RunAtLoad': True,
+    'UserName': 'root',
+}
+power_tune_plist = out / 'daemons/LaunchDaemons/org.unixnu.liuqin-power-tune.plist'
+power_tune_plist.write_bytes(plistlib.dumps(power_tune))
+power_tune_plist.chmod(0o644)
 liuqin_osk.stage(out, out / 'bin', out / 'daemons', args.page_size)
 status = os.environ.get('LIUQIN_STATUS_APP')
 if status:
