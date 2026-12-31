@@ -1,0 +1,76 @@
+Support wildcard (*) and negation (!name) rules in boot-arg vmm-hide.
+
+UniXNU's macos-vmm-present-proc-filter.patch limits vmm-hide to a 255-byte
+comma-separated exact-match list without spaces, which cannot cover System
+Settings ("System Settings"), AppleIDSettings, FamilySettings, appleaccountd,
+accountsd, cdpd, cloudd, bird, FindMy daemons, App Store/AMS daemons and
+AirPlay Receiver together. When AppleIDSettings reads kern.hv_vmm_present as 1,
+macOS System Settings locks the Apple Account pane into a restricted VM banner
+and fails to create mmAccount / load trusted devices.
+
+Extending native_vmm_present_hidden_in_list() with:
+  - "*"        match all processes (unless excluded by a "!" entry)
+  - "!name"    exclude exact process name (or "!prefix*"), highest priority
+  - "prefix*"  match process names with the given prefix
+  - "name"     exact match (100% backwards-compatible with upstream tests)
+
+lets the board ship `vmm-hide=*,!launchd,!WindowServer,!watchdogd,!loginwindow`
+so every Apple Account, iCloud, Find My, App Store and AirPlay process sees a
+physical Mac while keeping /defaults/vmm-present=1 for AMFI and returning 1 to
+launchd, WindowServer, watchdogd and loginwindow.
+
+diff --git a/bsd/kern/hvg_sysctl.c b/bsd/kern/hvg_sysctl.c
+index 9b663f0..43c77d5 100644
+--- a/bsd/kern/hvg_sysctl.c
++++ b/bsd/kern/hvg_sysctl.c
+@@ -137,6 +137,19 @@ sysctl_get_bootsessionuuid(__unused struct sysctl_oid *oidp,
+ extern const char *proc_best_name(proc_t p);
+ volatile uint32_t native_vmm_hide_hits = 0;
+ 
++static bool
++native_vmm_token_matches(const char *pat, size_t pat_len, const char *pname, size_t plen)
++{
++	if (pat_len == 0) {
++		return false;
++	}
++	if (pat[pat_len - 1] == '*') {
++		size_t prefix_len = pat_len - 1;
++		return plen >= prefix_len && strncmp(pat, pname, prefix_len) == 0;
++	}
++	return pat_len == plen && strncmp(pat, pname, pat_len) == 0;
++}
++
+ static bool
+ native_vmm_present_hidden_in_list(const char *list, const char *pname)
+ {
+@@ -145,18 +158,27 @@ native_vmm_present_hidden_in_list(const char *list, const char *pname)
+ 		return false;
+ 	}
+ 	size_t plen = strlen(pname);
++	bool matched = false;
+ 	for (const char *item = list; *item != '\0';) {
+ 		const char *comma = strchr(item, ',');
+ 		size_t len = comma != NULL ? (size_t)(comma - item) : strlen(item);
+-		if (len == plen && strncmp(item, pname, len) == 0) {
+-			return true;
++		if (len > 0) {
++			if (item[0] == '!') {
++				if (native_vmm_token_matches(item + 1, len - 1, pname, plen)) {
++					return false;
++				}
++			} else if (len == 1 && item[0] == '*') {
++				matched = true;
++			} else if (native_vmm_token_matches(item, len, pname, plen)) {
++				matched = true;
++			}
+ 		}
+ 		if (comma == NULL) {
+ 			break;
+ 		}
+ 		item = comma + 1;
+ 	}
+-	return false;
++	return matched;
+ }
+ 
+ static int
