@@ -407,6 +407,11 @@ class ShengBattery : public IOPMPowerSource {
             native_charger_auth_stats[14+i] = (auth.diagnostic_valid >> i) & 1 ? auth.diagnostic[i] : -1;
     }
     void handle(int result) {
+        if (!bm.in_flight && auth.moved > 0 && bm.moved != (uint8_t)auth.moved) {
+            bm.moved = (uint8_t)auth.moved;
+            IOLog("liuqin battery: detected ADSP second-gauge offset +%u (SlaveAuthentic=%u)\n",
+                  bm.moved, 139u + bm.moved);
+        }
         if (result == BmCycleDone) {
             publish();
             if (!observeCable() && (bm.valid >> BmUsbOnline) & 1) {

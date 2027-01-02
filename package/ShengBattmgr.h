@@ -43,7 +43,7 @@ typedef struct {
     int32_t value[BmFields];
     uint32_t valid;               /* bit per field in the latest refresh */
     uint32_t charge_known;        /* last successful status/USB-online readings survive transient errors */
-    uint8_t cursor, in_flight, enabled, slow_due;
+    uint8_t cursor, in_flight, enabled, slow_due, moved;
     uint32_t cycles_done, responses, notifications, errors, timeouts, ignored;
     uint32_t refresh_wanted;      /* a notification asked for a new cycle while one ran */
     int last_timeout;             /* the field the last timeout skipped, -1 none */

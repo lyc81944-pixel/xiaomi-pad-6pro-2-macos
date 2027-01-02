@@ -103,6 +103,8 @@ static int checks = 0, failed = 0;
 struct FakeDsp {
     uint32_t authentic, slave_authentic, pd_verified, verify_process;
     uint32_t svid, pdo2, adapter_id, vdm_state;
+    uint32_t moved;
+    int fail_vdm;
     int pdo_zero_reads_left;
     int host_role_answer;
     int host_role_requests;
@@ -165,6 +167,9 @@ static uint32_t dsp_reply(struct FakeDsp *d, const uint8_t *req, uint32_t req_le
         return 32;
     }
     if (op == 0x50 && prop == 12) { /* GET XM_VDM_AUTHENTICATION */
+        if (d->fail_vdm) {
+            return 32; /* 全 0 错误摘要，模拟非小米普通 PD 头 */
+        }
         int idx = -1;
         for (int i = 0; i < 10; ++i) {
             uint8_t s[16]; parse_hex(s, kSeeds[i], 16);
@@ -179,10 +184,11 @@ static uint32_t dsp_reply(struct FakeDsp *d, const uint8_t *req, uint32_t req_le
         swap_words(out + 16, digest);
         return 32;
     }
+    const uint32_t slave_auth_prop = 139u + d->moved;
     if (op == 0x51) {
         const uint32_t val = rd32(req + 20);
         if (prop == 3) d->authentic = val;
-        else if (prop == 139) d->slave_authentic = val;
+        else if (prop == slave_auth_prop) d->slave_authentic = val;
         else if (prop == 7) d->verify_process = val;
         else if (prop == 19) d->pd_verified = val;
         else if (prop >= 8 && prop <= 10) d->vdm_state = prop - 7;
@@ -191,7 +197,13 @@ static uint32_t dsp_reply(struct FakeDsp *d, const uint8_t *req, uint32_t req_le
     }
     uint32_t val = 0;
     if (prop == 3) val = d->authentic;
-    else if (prop == 139) val = d->slave_authentic;
+    else if (prop == slave_auth_prop) val = d->slave_authentic;
+    else if (prop == 120u + d->moved) val = 2000000u;
+    else if (prop == 121u + d->moved) val = 4000000u;
+    else if (prop == 122u + d->moved) val = 950u;
+    else if (prop == 152u + d->moved) val = 1980000u;
+    else if (prop == 153u + d->moved) val = 3950000u;
+    else if (prop == 154u + d->moved) val = 940u;
     else if (prop == 18) val = d->svid;
     else if (prop == 20) {
         if (d->pdo_zero_reads_left > 0) { d->pdo_zero_reads_left--; val = 0; }
@@ -287,15 +299,16 @@ int main(void) {
     CHECK(a.state == ChargeDone && a.adapter_verified == 0u && a.pd_marked == 1u);
     CHECK(d.pd_verified == 1u && d.host_role_requests == 0);
 
-    /* 5. 固定 PD (6) 稍后升级为 PD_PPS (8) 时自动重跑并放行 */
+    /* 5. 非小米普通固定 PD (svid=0, type=6) 探测 1 次失败后安静结束；稍后升级为 PD_PPS (8) 自动放行 */
     sheng_charge_auth_observe(&a, 0, 0, t + 100);
-    d.svid = 0x0000u; d.pdo2 = 0x00012c96u; d.pd_verified = 0;
+    d.svid = 0x0000u; d.pdo2 = 0x00012c96u; d.pd_verified = 0; d.fail_vdm = 1; d.host_role_answer = 1; d.host_role_requests = 0;
     sheng_charge_auth_observe(&a, 1, 6, t + 200);
     t = drive(&a, &d, t + 200);
-    CHECK(a.state == ChargeDone && d.pd_verified == 0u && a.pd_marked == 0u);
+    CHECK(d.host_role_requests == 1 && a.state == ChargeDone && d.pd_verified == 0u && a.pd_marked == 0u);
     sheng_charge_auth_observe(&a, 1, 8, t + 300);
     t = drive(&a, &d, t + 300);
     CHECK(a.state == ChargeDone && d.pd_verified == 1u && a.pd_marked == 1u);
+    d.fail_vdm = 0;
 
     /* 6. 小米适配器 Host 角色连续 3 次失败后，自动优雅降级放行标准 PPS */
     sheng_charge_auth_observe(&a, 0, 0, t + 100);
@@ -311,6 +324,44 @@ int main(void) {
     sheng_charge_auth_observe(&a, 1, 8, t + 200);
     t = drive(&a, &d, t + 200);
     CHECK(d.pd_verified == 0u && a.pd_marked == 0u && a.state == ChargeDone);
+
+    /* 8. HyperOS 3 (+3 偏移) + 小米原装 67W 不自报 SVID (svid=0, real=6, pdo2=0x2d12c) 全流程 */
+    ShengChargeAuth a3;
+    struct FakeDsp d3 = {0};
+    d3.moved = 3u;
+    d3.authentic = 1u; d3.slave_authentic = 1u; /* 开机固件已预认证，142 读出 1 */
+    d3.svid = 0u; d3.pdo2 = 0x2d12cu; d3.adapter_id = 0x0000a661u; d3.host_role_answer = 1;
+    sheng_charge_auth_init(&a3, &kCrypto);
+    sheng_charge_auth_observe(&a3, 1, 6, 1000);
+    uint64_t t3 = drive(&a3, &d3, 1000);
+    (void)t3;
+    CHECK(a3.moved == 3 && a3.gauge_verified == 3u);
+    CHECK(d3.host_role_requests == 1 && a3.adapter_verified == 1u && a3.pd_marked == 1u && d3.pd_verified == 1u && a3.state == ChargeDone);
+
+    /* 同步 moved=3 给 ShengBattmgr 后，双电芯与 SlaveAuthentic 属性编号自动平移 +3 */
+    ShengBattmgr bm3;
+    sheng_battmgr_init(&bm3);
+    bm3.moved = (uint8_t)a3.moved;
+    sheng_battmgr_refresh(&bm3, 1);
+    int seen_g1 = 0, seen_g2 = 0, seen_s142 = 0, seen_sus37 = 0;
+    for (int i = 0; i < 40; ++i) {
+        uint8_t req[SHENG_BATTMGR_REQUEST_BYTES];
+        uint32_t n = sheng_battmgr_next(&bm3, req);
+        if (!n) break;
+        const uint32_t op = rd32(req + 8), prop = rd32(req + 16);
+        if (op == SHENG_BATTMGR_OP_BOARD_GET) {
+            if (prop == 123) seen_g1 = 1;
+            if (prop == 155) seen_g2 = 1;
+            if (prop == 142) seen_s142 = 1;
+            if (prop == 37) seen_sus37 = 1;
+            CHECK(prop != 120 && prop != 152 && prop != 139);
+        }
+        uint8_t rep[24] = {0};
+        wr32(rep, SHENG_BATTMGR_OWNER); wr32(rep+4, 1); wr32(rep+8, op);
+        wr32(rep+12, prop); wr32(rep+16, 0); wr32(rep+20, 0);
+        sheng_battmgr_receive(&bm3, rep, 24);
+    }
+    CHECK(seen_g1 && seen_g2 && seen_s142 && seen_sus37);
 
     if (!failed) printf("PASS: %d SM8475 liuqin charge-auth & battmgr checks\n", checks);
     return failed != 0;

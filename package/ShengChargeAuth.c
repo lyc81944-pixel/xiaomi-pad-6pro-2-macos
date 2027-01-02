@@ -28,7 +28,13 @@ enum {
     QuickChargeType = 44,
     ApdoMax = 45,
     PowerMax = 46,
+    Gauge1Remaining = 120,
     SlaveAuthentic = 139,
+    Gauge2Remaining = 152,
+    GaugeFullLow = 1000000,   /* uAh：电芯满充容量合理下限 */
+    GaugeFullHigh = 6000000,  /* uAh：电芯满充容量合理上限 */
+    GaugeRemainingLow = 10000,
+    NumbersSilent = 6,
     MaxPdoWaits = 16,         /* 最初约 8 秒内每 500 ms 等待 PDO2 就绪 */
     MaxAdapterAttempts = 3,   /* 小米适配器最多重试 3 轮（退避 1 s、2 s） */
     UsbTypePdPps = 8
@@ -118,24 +124,60 @@ static void enter_adapter_or_idle(ShengChargeAuth *a, uint64_t now) {
     a->state = ChargeAdapterCheck;
     a->due_ms = now + 100;
 }
+/* 单颗电量计三元组校验（剩余容量 uAh、满充容量 uAh、健康度千分比） */
+static int gauge_at(const int32_t *number) {
+    const int32_t remaining = number[0], full = number[1], health = number[2];
+    return full >= GaugeFullLow && full <= GaugeFullHigh &&
+           remaining >= GaugeRemainingLow && remaining <= full + full / 8 &&
+           health >= 0 && health <= 1000;
+}
+/* 同时匹配相距 32 的双电芯电量计，返回固件相对基准 (120/152) 的偏移量（例如 HyperOS 3 为 +3） */
+static int8_t numbers_moved(const int32_t *numbers) {
+    enum {
+        First = Gauge1Remaining - ChargeNumbersFirst,
+        Second = Gauge2Remaining - ChargeNumbersFirst,
+        Most = ChargeNumbersCount - Second - 3
+    };
+    for (int by = 0; by <= Most; ++by) {
+        if (gauge_at(numbers + First + by) && gauge_at(numbers + Second + by)) return (int8_t)by;
+    }
+    return -1;
+}
+static void numbers_begin(ShengChargeAuth *a, uint64_t now) {
+    a->state = ChargeNumbers;
+    a->number_cursor = 0;
+    a->number_silent = 0;
+    a->due_ms = now;
+    for (unsigned i = 0; i < ChargeNumbersCount; ++i) a->numbers[i] = ChargeNumberUnread;
+}
+static uint32_t authentic_prop(const ShengChargeAuth *a) {
+    return a->slave ? SlaveAuthentic + (uint32_t)(a->moved > 0 ? a->moved : 0) : Authentic;
+}
 static void enter_next_gauge(ShengChargeAuth *a, uint64_t now) {
     if ((a->gauge_verified & 1u) == 0u) {
         a->slave = 0; a->tries = 0; a->state = ChargeGaugeCheck; a->due_ms = now;
     } else if ((a->gauge_verified & 2u) == 0u) {
-        a->slave = 1; a->tries = 0; a->state = ChargeGaugeCheck; a->due_ms = now + 200;
+        a->slave = 1; a->tries = 0;
+        if (a->moved < 0) numbers_begin(a, now);
+        else { a->state = ChargeGaugeCheck; a->due_ms = now + 200; }
     } else {
         enter_adapter_or_idle(a, now);
     }
 }
 static void failure(ShengChargeAuth *a, int result, uint64_t now) {
+    if (a->state == ChargeNumbers) {
+        a->number_cursor++;
+        return;
+    }
     a->errors++; a->last_result = result;
     if (a->state >= ChargeGaugeCheck && a->state <= ChargeGaugeMark && a->tries < 10) {
         a->retries++; a->state = ChargeGaugeChallenge; a->due_ms = now + 200; return;
     }
-    /* 小米适配器握手失败：按 1 s / 2 s 退避最多重试 3 轮；最终仍失败则按标准 PPS 放行（如符合条件） */
+    /* 小米适配器握手失败：明确 0x2717 按退避最多重试 3 轮；未报 SVID (0) 仅探测 1 轮，失败后按标准 PPS 回退 */
     if (a->state >= ChargeHostRole && a->state <= ChargeVerified) {
         const int in_vdm = a->state >= ChargeVdmWrite && a->state <= ChargeVerified;
-        if (a->adapter_attempts < MaxAdapterAttempts) {
+        const uint8_t max_attempts = a->diagnostic[ChargeAdapterSvid] == 0x2717 ? MaxAdapterAttempts : 1u;
+        if (a->adapter_attempts < max_attempts) {
             const uint64_t backoff = a->adapter_attempts == 1 ? 1000u : 2000u;
             a->retries++;
             a->adapter_verified = 0;
@@ -157,6 +199,11 @@ static void failure(ShengChargeAuth *a, int result, uint64_t now) {
             a->due_ms = now + 50;
             return;
         }
+        /* 无 SVID 探测失败（如普通固定 PD 头或电脑口拒切 host）：干净结束而不报致命错误 */
+        if (a->diagnostic[ChargeAdapterSvid] == 0) {
+            diagnostics(a, 0);
+            return;
+        }
     }
     diagnostics(a, result);
 }
@@ -173,6 +220,7 @@ static void vdm_next(ShengChargeAuth *a, uint64_t now) {
 void sheng_charge_auth_init(ShengChargeAuth *a, const ShengChargeCrypto *crypto) {
     memset(a, 0, sizeof *a);
     a->allow_standard_pps = 1;
+    a->moved = -1;
     if (crypto) {a->crypto = *crypto; a->enabled = crypto->random && crypto->hmac;}
 }
 void sheng_charge_auth_set_allow_pps(ShengChargeAuth *a, int allow) {
@@ -189,9 +237,14 @@ void sheng_charge_auth_reconnect(ShengChargeAuth *a, uint64_t now) {
     const uint32_t generation = a->generation, pending = a->pending, opcode = a->opcode,
                    property = a->property, bytes = a->pending_bytes, gauge_verified = a->gauge_verified;
     const uint8_t allow_pps = a->allow_standard_pps;
+    const int8_t moved = a->moved;
+    int32_t saved_numbers[ChargeNumbersCount];
+    memcpy(saved_numbers, a->numbers, sizeof saved_numbers);
     sheng_charge_auth_init(a, &crypto);
     a->allow_standard_pps = allow_pps;
     a->gauge_verified = gauge_verified;
+    a->moved = moved;
+    memcpy(a->numbers, saved_numbers, sizeof a->numbers);
     a->generation = generation; a->due_ms = now;
     if (pending) {
         a->pending = a->cancelled = 1;
@@ -232,14 +285,25 @@ uint32_t sheng_charge_auth_next(ShengChargeAuth *a, uint64_t now, uint8_t out[SH
     if ((a->state == ChargeDone || a->state == ChargeFailed) && a->diagnostic_due) diagnostics(a, a->result);
     switch (a->state) {
     case ChargeGaugeCheck:
-        return scalar(a, out, Get, a->slave ? SlaveAuthentic : Authentic, 0);
+        return scalar(a, out, Get, authentic_prop(a), 0);
     case ChargeGaugeChallenge:
         a->crypto.random(a->challenge, 32); a->tries++;
         request(a, out, Set, VerifyDigest, 52); memcpy(out + 16, a->challenge, 32); out[48] = a->slave; return 52;
     case ChargeGaugeDigest:
         request(a, out, Get, VerifyDigest, 52); out[48] = a->slave; return 52;
     case ChargeGaugeMark:
-        return scalar(a, out, Set, a->slave ? SlaveAuthentic : Authentic, 1);
+        return scalar(a, out, Set, authentic_prop(a), 1);
+    case ChargeNumbers:
+        if (a->number_cursor < ChargeNumbersCount)
+            return scalar(a, out, Get, ChargeNumbersFirst + a->number_cursor, 0);
+        a->moved = numbers_moved(a->numbers);
+        if (a->moved >= 0) {
+            a->state = ChargeGaugeCheck;
+        } else {
+            a->errors++;
+            diagnostics(a, ChargeNoNumbers);
+        }
+        return sheng_charge_auth_next(a, now, out);
     case ChargeAdapterCheck:
         return scalar(a, out, Get, (a->diagnostic_valid & (1u << ChargeAdapterSvid)) ? Pdo2 : AdapterSvid, 0);
     case ChargeHostRole:
@@ -308,7 +372,7 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
                 a->state = ChargePdMark;
                 a->due_ms = now + 50;
             } else {
-                diagnostics(a, a->result);
+                diagnostics(a, a->diagnostic[ChargeAdapterSvid] == 0 ? 0 : a->result);
             }
         } else {
             failure(a, result, now);
@@ -318,7 +382,12 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
     const uint32_t value = get32(data + 16);
     switch (a->state) {
     case ChargeGaugeCheck:
-        if (value == 1) gauge_done(a, now); else a->state = ChargeGaugeChallenge;
+        if (value == 1) gauge_done(a, now);
+        else if (value && a->slave) { a->errors++; a->moved = -1; diagnostics(a, ChargeNoNumbers); }
+        else a->state = ChargeGaugeChallenge;
+        break;
+    case ChargeNumbers:
+        a->numbers[a->number_cursor++] = (int32_t)value;
         break;
     case ChargeGaugeChallenge:
         a->state = ChargeGaugeDigest; a->due_ms = now + 1400;
@@ -353,8 +422,9 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
                 } else {
                     diagnostics(a, 0);
                 }
-            } else if (a->diagnostic[ChargeAdapterSvid] == 0x2717) {
-                /* 小米协议适配器：先切 host 数据角色再走 UVDM 握手 */
+            } else if (a->diagnostic[ChargeAdapterSvid] == 0x2717 ||
+                       (!a->diagnostic[ChargeAdapterSvid] && a->adapter_attempts == 0)) {
+                /* 小米协议适配器（含不主动报 SVID 的小米原装 67W 头）：先切 host 数据角色再走 UVDM 握手 */
                 uint8_t seed; a->crypto.random(&seed, 1); a->seed_index = seed % 10;
                 a->adapter_attempts++;
                 a->state = ChargeHostRole; a->host_ready = 0; a->deadline_ms = now + 5000;
@@ -417,7 +487,7 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
             a->state = ChargePdMark;
             a->due_ms = now + 50;
         } else {
-            diagnostics(a, a->result);
+            diagnostics(a, a->diagnostic[ChargeAdapterSvid] == 0 ? 0 : a->result);
         }
         break;
     case ChargePdMark:
@@ -438,6 +508,7 @@ void sheng_charge_auth_timeout(ShengChargeAuth *a, uint64_t now) {
     a->pending = 0; a->timeouts++;
     if (a->cancelled) {a->cancelled = 0; return;}
     if (a->state == ChargeDiagnostics) {a->diagnostic_valid &= ~(1u << a->diagnostic_cursor); a->diagnostic_cursor++; return;}
+    if (a->state == ChargeNumbers && ++a->number_silent >= NumbersSilent) {a->number_cursor = ChargeNumbersCount; return;}
     failure(a, -60, now);
 }
 uint32_t sheng_charge_auth_wait_ms(const ShengChargeAuth *a, uint64_t now) {

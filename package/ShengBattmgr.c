@@ -22,11 +22,11 @@ static const struct {uint8_t opcode, property, slow;} kFields[BmFields] = {
     [BmUsbCurrent] = {SHENG_BATTMGR_OP_USB_GET, 3, 0},
     [BmTimeToEmpty] = {SHENG_BATTMGR_OP_BATTERY_GET, 21, 0},
     [BmTimeToFull] = {SHENG_BATTMGR_OP_BATTERY_GET, 20, 0},
-    /* the fuel gauges: remaining and full charge of each (mAh) */
-    [BmGauge1Remaining] = {SHENG_BATTMGR_OP_BOARD_GET, 0x8a, 0},
-    [BmGauge1Full] = {SHENG_BATTMGR_OP_BOARD_GET, 0x8b, 0},
-    [BmGauge2Remaining] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa6, 0},
-    [BmGauge2Full] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa7, 0},
+    /* the fuel gauges: remaining and full charge of each (uAh, liuqin 120/121 & 152/153 + moved) */
+    [BmGauge1Remaining] = {SHENG_BATTMGR_OP_BOARD_GET, 120, 0},
+    [BmGauge1Full] = {SHENG_BATTMGR_OP_BOARD_GET, 121, 0},
+    [BmGauge2Remaining] = {SHENG_BATTMGR_OP_BOARD_GET, 152, 0},
+    [BmGauge2Full] = {SHENG_BATTMGR_OP_BOARD_GET, 153, 0},
     [BmFull] = {SHENG_BATTMGR_OP_BATTERY_GET, 18, 1},
     [BmDesign] = {SHENG_BATTMGR_OP_BATTERY_GET, 17, 1},
     [BmCycles] = {SHENG_BATTMGR_OP_BATTERY_GET, 16, 1},
@@ -36,15 +36,21 @@ static const struct {uint8_t opcode, property, slow;} kFields[BmFields] = {
     [BmChargeType] = {SHENG_BATTMGR_OP_BATTERY_GET, 3, 0},
     [BmThermalLevel] = {SHENG_BATTMGR_OP_BATTERY_GET, 10, 0},
     [BmChargeCurrent] = {SHENG_BATTMGR_OP_BATTERY_GET, 12, 0},
-    /* SM8475 (liuqin) ADSP 小米扩展属性编号（0x50，已由 liuqin qcom_battmgr 硬件实测确认） */
+    /* SM8475 (liuqin) ADSP 小米扩展属性编号（0x50，119 起随固件版本叠加 b->moved） */
     [BmRealType] = {SHENG_BATTMGR_OP_BOARD_GET, 6, 0},
     [BmPowerMax] = {SHENG_BATTMGR_OP_BOARD_GET, 46, 0},
     [BmPdVerified] = {SHENG_BATTMGR_OP_BOARD_GET, 19, 0},
     [BmAuthentic] = {SHENG_BATTMGR_OP_BOARD_GET, 3, 1},
     [BmSlaveAuthentic] = {SHENG_BATTMGR_OP_BOARD_GET, 139, 1},
-    [BmInputSuspend] = {SHENG_BATTMGR_OP_BOARD_GET, 0x2a, 0},
+    [BmInputSuspend] = {SHENG_BATTMGR_OP_BOARD_GET, 37, 0},
 };
 #define NO_CYCLE 0xff
+enum {MovesFrom = 119};
+static uint32_t property_of(const ShengBattmgr *b)
+{
+    const uint32_t property = kFields[b->cursor].property;
+    return property + (kFields[b->cursor].opcode == SHENG_BATTMGR_OP_BOARD_GET && property >= MovesFrom ? b->moved : 0u);
+}
 
 static void put32(uint8_t *p, uint32_t v) {p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);}
 static uint32_t le32(const uint8_t *p) {return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;}
@@ -132,7 +138,7 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
     if (b->cursor == NO_CYCLE || b->cursor >= BmFields) return 0;
     header(out, kFields[b->cursor].opcode);
     put32(out + 12, 0);
-    put32(out + 16, kFields[b->cursor].property);
+    put32(out + 16, property_of(b));
     put32(out + 20, 0);
     b->in_flight = 1;
     return SHENG_BATTMGR_REQUEST_BYTES;
@@ -217,7 +223,7 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
     }
     if (b->cursor == NO_CYCLE || b->cursor >= BmFields || !b->in_flight || length < 24) {b->ignored++; return BmIgnored;}
     const uint32_t property = le32(data + 12), value = le32(data + 16), result = le32(data + 20);
-    if (opcode != kFields[b->cursor].opcode || property != kFields[b->cursor].property) {b->ignored++; return BmIgnored;}
+    if (opcode != kFields[b->cursor].opcode || property != property_of(b)) {b->ignored++; return BmIgnored;}
     b->responses++;
     if (result) {
         b->errors++;

@@ -435,10 +435,12 @@ static inline uint32_t ucsi_tick(struct QcomUcsi *u, uint8_t *out) {
     return ucsi_read_request(out);
 }
 /* MiPPS authentication uses the host data role. SET_UOR leaves the power role
- * and the firmware's PD/PPS contract unchanged. */
+ * and the firmware's PD/PPS contract unchanged. A computer, which says in its offer
+ * that it speaks USB, keeps its role so the connection is never dropped. */
 static inline uint32_t ucsi_request_data_host(struct QcomUcsi *u, uint8_t *out) {
     if (u->state != kUcsiReady || !u->connected || u->data_host_requested || u->data_host_error ||
         u->power_op_mode != kUcsiPwrOpModePd || u->partner != kUcsiPartnerDfp) return 0;
+    if (u->usb) {u->data_host_error = 1; return 0;}
     u->data_host_requested = 1;
     return ucsi_command(u, kUcsiSetDataHost, out, kUcsiDataHost);
 }
