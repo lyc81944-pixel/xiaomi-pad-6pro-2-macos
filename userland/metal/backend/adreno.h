@@ -14,6 +14,8 @@ struct Limits {
     uint64_t workingSetBytes, maxBufferBytes;
     uint32_t linearTextureAlignment;                   // bytes, of address and row
     bool cachedMemory;                                 // Storage::Cached exists
+    bool logsPasses;                                   // the kernel wants PassLog.h
+    bool triesDrawing;                                 // and every way of drawing in turn
 };
 
 struct Device {
@@ -25,6 +27,10 @@ struct Device {
 
 // The process's device, opened on the first call; null when the kernel has none.
 Device *open(io_service_t accelerator);
+// How the render passes that this thread ends from here on are drawn: as Turnip finds best, straight into memory, or in tile memory where they
+// fit. Turnip's own choice was wrong for much of what the compositor draws (reports/installer-runs.md, 0.5.12), see driver/DrawingChoice.h.
+enum class Drawing : uint8_t { Own, Memory, Tiles };
+void setDrawing(Drawing);
 // A line for the kernel's log, of which each process has a few.
 void note(const char *text);
 

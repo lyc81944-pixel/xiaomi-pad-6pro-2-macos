@@ -18,7 +18,6 @@
 #include <mach/mach_time.h>
 #include "darwin/backend/adreno.h"
 #include "tu_util.h"
-#define SURFACE_COMPRESSION 1                          // Mesa's layout is compared, though no surface here has it
 #include "../../SurfacePixels.h"
 #include "darwin/backend/screen_rows.h"
 #include "streams.h"
@@ -918,12 +917,12 @@ static void memorylessStencilTakesNoMemory(Queue *queue) {
     target.depth = picture(1024, 1024, D32, true, VK_SAMPLE_COUNT_4_BIT);
     target.stencil = picture(1024, 1024, S8, true, VK_SAMPLE_COUNT_4_BIT);
     for (const bool tiles : {true, false}) {
-        tu_env.debug = tiles ? tileMemory : noTileMemory;
+        setDrawing(tiles ? Drawing::Tiles : Drawing::Memory);
         moves(queue, draws, target, {}, {1024, 1024}, VK_SAMPLE_COUNT_4_BIT, cleared, cleared);
         CHECK(fake::find(target.stencil.memory.address)->state == (tiles ? GpuBoEmpty : GpuBoKeep));
     }
     CHECK(fake::find(target.depth.memory.address)->state == GpuBoKeep);
-    tu_env.debug = 0;
+    setDrawing(Drawing::Own);
     destroy(target);
     vkDestroyPipeline(device->handle, draws, nullptr);
 }

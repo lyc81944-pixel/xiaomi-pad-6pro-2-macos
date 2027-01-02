@@ -13,10 +13,14 @@
 #include <stdint.h>
 
 enum {
-    LQ_GPU_SPAN = 4,        /* 负载评估窗口数（8 ms × 4 ≈ 32 ms，覆盖约 4 个 120 Hz 帧） */
-    LQ_GPU_KEEP = 24,       /* 降频前观察的历史峰值窗口数（8 ms × 24 ≈ 192 ms） */
-    LQ_GPU_DOWN = 6,        /* 连续需要更低频率的窗口数（8 ms × 6 ≈ 48 ms）后再降一档 */
-    LQ_GPU_INPUT_MHZ = 765, /* 触摸、键盘或指针交互期间的 GPU 频率下限（level 10） */
+    LQ_GPU_SPAN = 3,        /* windows the need is taken over, about 50 ms */
+    LQ_GPU_KEEP = 16,       /* windows whose highest need a step down looks at, about 260 ms */
+    LQ_GPU_DOWN = 4,        /* windows in a row that need less before one step down */
+    LQ_GPU_INPUT_MHZ = 710, /* at least this while the user touches, types or moves the pointer */
+    LQ_GPU_REST_LEVEL = 2,  /* 285 MHz with the memory's second rate: where a GPU without work waits (kern.sched_profile 1 and 2) */
+    LQ_GPU_REST_MS = 500,   /* without work before it goes there */
+    LQ_GPU_REST_LOOK_MS = 100,
+    LQ_GPU_INPUT_IDLE_MS = 80, /* input keeps the clock up only while the GPU has had work within this */
 };
 
 struct lq_gpu_load {
@@ -34,8 +38,9 @@ static inline unsigned lq_gpu_level_for(const uint32_t *mhz, unsigned top, uint6
     return l;
 }
 
-/* 120 Hz 面向流畅度与能效平衡的调频策略：目标 66% 负载，连续高负载（>80% 或持续运行 >=40 ms）立即冲顶，
- * 降频保持一档一档平滑回落，避免窗口切换与动画掉帧。 */
+/* The level after a window of `ns` that was busy for `busy_ns` at level `cur`: two thirds busy is the aim. Up at once, to the top when
+ * the span was over 85 % busy or the GPU worked for 50 ms without a break; down one level at a time, as soon as the next lower one
+ * would have done for all of the last sixteen windows. */
 static inline unsigned lq_gpu_level_next(struct lq_gpu_load *s, const uint32_t *mhz, unsigned top, unsigned floor, unsigned cur,
                                          uint64_t busy_ns, uint64_t ns)
 {
@@ -56,10 +61,10 @@ static inline unsigned lq_gpu_level_next(struct lq_gpu_load *s, const uint32_t *
     uint64_t peak = 0;
     for (unsigned i = 0; i < LQ_GPU_KEEP; ++i)
         if (s->need[i] > peak) peak = s->need[i];
-    s->run_ns = busy_ns * 100 >= ns * 90 ? s->run_ns + ns : 0;
+    s->run_ns = busy_ns * 100 >= ns * 95 ? s->run_ns + ns : 0;
 
     unsigned want = cur;
-    if (busy * 100 > all * 80 || s->run_ns >= 40000000ull) want = top;
+    if (busy * 100 > all * 85 || s->run_ns >= 50000000ull) want = top;
     else if (need > mhz[cur]) want = lq_gpu_level_for(mhz, top, need);
     else if (cur > floor && peak <= mhz[cur - 1]) {
         if (++s->down >= LQ_GPU_DOWN) want = cur - 1;
@@ -67,6 +72,19 @@ static inline unsigned lq_gpu_level_next(struct lq_gpu_load *s, const uint32_t *
     }
     s->down = 0;
     return want < floor ? floor : want;
+}
+
+/* Whether a GPU that had no work for quiet_ns goes below its floor. The floor, 439 MHz, is there so that a frame does not start slowly; that
+ * is safe to leave only because the GPU's next job itself wakes the loop, which then asks for 580 MHz at once. */
+static inline bool lq_gpu_rests(int rules, bool active, uint64_t quiet_ns)
+{
+    return rules && !active && quiet_ns >= LQ_GPU_REST_MS * 1000000ull;
+}
+
+/* Whether input asks for LQ_GPU_INPUT_MHZ. Before, every key did for 800 ms, whether anything was drawn or not. */
+static inline bool lq_gpu_input_counts(int rules, bool active, uint64_t quiet_ns)
+{
+    return !rules || active || quiet_ns < LQ_GPU_INPUT_IDLE_MS * 1000000ull;
 }
 
 #endif /* LIUQIN_GPU_LEVEL_POLICY_H */

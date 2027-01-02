@@ -428,9 +428,21 @@ static int unixnu_cpufreq SYSCTL_HANDLER_ARGS {
   return SYSCTL_OUT(req, text, length);
 }
 static const char d_cpufreq[] __attribute__((unused, section("__DATA_CONST,__const"))) =
-    "Cached EPSS domain state and CPU governor sample (kHz, per mille, nanoseconds)";
+    "CPU clusters and L3: votes, load, levels in MHz with their millivolts";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_cpufreq, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_cpufreq, "A",
             d_cpufreq);
+
+// kern.unixnu_gpufreq (PongAdrenoPlatform.cpp): the GPU's level and how long it stood at each since the start.
+extern size_t liuqin_gpu_levels_text(char *, size_t) __attribute__((weak_import));
+static int unixnu_gpufreq SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!liuqin_gpu_levels_text) return ENOTSUP;
+  char text[768];
+  const size_t length = liuqin_gpu_levels_text(text, sizeof text);
+  return SYSCTL_OUT(req, text, length);
+}
+static const char d_gpufreq[] BDE_DC = "GPU: level, load and the seconds at each level";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_gpufreq, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_gpufreq, "A", d_gpufreq);
 
 // Raw LUT rows are returned from the lock-protected cache; this read path never touches EPSS.
 extern size_t sheng_cpufreq_lut_snapshot_copy(void *, size_t) __attribute__((weak_import));
@@ -798,6 +810,21 @@ static int unixnu_charge_limit SYSCTL_HANDLER_ARGS {
 static const char d_charge_limit[] BDE_DC = "Opt-in battery charge limit percent (0=off, 60..95)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_charge_limit, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_charge_limit, "I",
             d_charge_limit);
+
+// CpuFreqProbe.cpp: kern.sched_profile, typed on the tablet.
+extern int liuqin_sched_profile(int set, int value) __attribute__((weak_import));
+static int unixnu_sched_profile SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&liuqin_sched_profile) return ENOTSUP;
+  int value = liuqin_sched_profile(0, 0);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  return liuqin_sched_profile(1, value) < 0 ? EINVAL : 0;
+}
+static const char d_sched_profile[] BDE_DC = "Rules for the CPU and GPU clocks, until the next restart (0=as up to 0.4.10, 1=for the SM8475, 2=as 1 with core 7 kept for GPU work)";
+SYSCTL_PROC(_kern, OID_AUTO, sched_profile, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_sched_profile, "I", d_sched_profile);
 
 static int unixnu_kb_backlight SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
@@ -1252,6 +1279,10 @@ extern volatile uint32_t native_gpu_dcvs_extra[5] __attribute__((weak_import));
 extern volatile uint32_t native_gpu_llcc[16] __attribute__((weak_import));
 extern volatile uint32_t sheng_edge_cross_type_steals[2] __attribute__((weak_import));
 extern volatile uint32_t sheng_edge_idle_beside_excess[2] __attribute__((weak_import));
+extern volatile uint32_t sheng_edge_bg_spills __attribute__((weak_import));
+extern volatile uint32_t sheng_edge_df_spills __attribute__((weak_import));
+extern volatile uint32_t sheng_edge_df_steals __attribute__((weak_import));
+extern volatile uint32_t sheng_edge_idle_beside_queued[2][8] __attribute__((weak_import));
 extern volatile int32_t sheng_sleep_stats[8] __attribute__((weak_import));
 extern volatile int32_t native_buttons_stats[10] __attribute__((weak_import));
 extern unsigned sheng_thermal_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
@@ -1416,9 +1447,16 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
     DD_PUT(f_ifpc, ip[0], ip[1], ip[2], ip[3], ip[4], ip[5], ip[6], ip[7], ip[8], ip[9], ip[10], ip[11]);
   }
   if (&sheng_edge_cross_type_steals && &sheng_edge_idle_beside_excess) {
-    static const char f_edge[] BL_DC_STR = "[edge] steals E=%u P=%u idle_beside_excess E=%u P=%u\n";
+    static const char f_edge[] BL_DC_STR = "[edge] steals E=%u P=%u idle_beside_excess E=%u P=%u background_to_P=%u default_to_E=%u fetched=%u\n";
     DD_PUT(f_edge, sheng_edge_cross_type_steals[0], sheng_edge_cross_type_steals[1],
-           sheng_edge_idle_beside_excess[0], sheng_edge_idle_beside_excess[1]);
+           sheng_edge_idle_beside_excess[0], sheng_edge_idle_beside_excess[1],
+           &sheng_edge_bg_spills ? sheng_edge_bg_spills : 0, &sheng_edge_df_spills ? sheng_edge_df_spills : 0,
+           &sheng_edge_df_steals ? sheng_edge_df_steals : 0);
+    if (&sheng_edge_idle_beside_queued) {
+      static const char f_edge_q[] BL_DC_STR = "[edge idle E] fp=%u fg=%u in=%u df=%u ut=%u bg=%u none=%u own=%u\n";
+      const volatile uint32_t *q = sheng_edge_idle_beside_queued[0];
+      DD_PUT(f_edge_q, q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]);
+    }
   }
   if (&sheng_thermal_row) {
     char trow[256];

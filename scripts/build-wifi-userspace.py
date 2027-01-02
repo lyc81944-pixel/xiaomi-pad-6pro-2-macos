@@ -65,7 +65,7 @@ job = {'Label': 'org.unixnu.wifi.supplicant',
                             '-c/private/var/ngpu/etc/wifi/wpa_supplicant.conf', '-q', '-s'],
        'RunAtLoad': True, 'KeepAlive': True, 'ThrottleInterval': 3, 'UserName': 'root', 'Umask': 0o77, 'ProcessType': 'Interactive'}
 (out / 'daemons/LaunchDaemons/org.unixnu.wifi.supplicant.plist').write_bytes(plistlib.dumps(job))
-# 禁用平板无对应硬件或高耗资源的系统级后台（prngseedd/modelcatalogd/遥测/Time Machine；
+# 禁用平板无对应硬件或高耗资源的系统级后台（prngseedd/modelcatalogd/遥测/Time Machine/PerfPowerServices 耗电遥测死循环；
 # 保留 mobileactivationd 以确保系统设置 Apple ID / iCloud 设备校验正常收尾），
 # 并首次关闭全盘 Spotlight 索引（保留用户后续手动 sudo mdutil -a -i on 恢复的能力）。
 system_disabled_jobs = (
@@ -76,15 +76,24 @@ system_disabled_jobs = (
     'com.apple.backupd-helper',
     'com.apple.backupd-auto',
     'com.apple.SubmitDiagInfo',
+    'com.apple.PerfPowerServices',
+    'com.apple.PerfPowerServicesExtended',
+    'com.apple.perfpowermetricd',
 )
+system_jobs_list = ' '.join(system_disabled_jobs)
 system_disable_script = (
-    '; '.join(f'/bin/launchctl disable system/{name} >/dev/null 2>&1 || true' for name in system_disabled_jobs)
-    + '; /bin/launchctl enable system/com.apple.mobileactivationd >/dev/null 2>&1 || true'
-    + '; if [ ! -f /var/db/.liuqin-spotlight-off ]; then '
-    + '/usr/bin/mdutil -a -i off >/dev/null 2>&1 || true; '
-    + '/usr/bin/touch /var/db/.liuqin-spotlight-off >/dev/null 2>&1 || true; fi'
-    + '; /bin/mkdir -p /usr/local/bin >/dev/null 2>&1 || true'
-    + '; /bin/ln -sf /private/var/ngpu/bin/liuqin-update /usr/local/bin/liuqin-update >/dev/null 2>&1 || true'
+    'sys_marker="/var/db/.liuqin-sys-tune-v2"; '
+    f'for svc in {system_jobs_list}; do '
+    '/bin/launchctl disable "system/$svc" >/dev/null 2>&1 || true; '
+    'if [ ! -f "$sys_marker" ]; then /bin/launchctl bootout "system/$svc" >/dev/null 2>&1 || true; fi; '
+    'done; '
+    'if [ ! -f "$sys_marker" ]; then /usr/bin/touch "$sys_marker" >/dev/null 2>&1 || true; fi; '
+    '/bin/launchctl enable system/com.apple.mobileactivationd >/dev/null 2>&1 || true; '
+    'if [ ! -f /var/db/.liuqin-spotlight-off ]; then '
+    '/usr/bin/mdutil -a -i off >/dev/null 2>&1 || true; '
+    '/usr/bin/touch /var/db/.liuqin-spotlight-off >/dev/null 2>&1 || true; fi; '
+    '/bin/mkdir -p /usr/local/bin >/dev/null 2>&1 || true; '
+    '/bin/ln -sf /private/var/ngpu/bin/liuqin-update /usr/local/bin/liuqin-update >/dev/null 2>&1 || true'
 )
 quiet = {'Label': 'org.unixnu.disabled-jobs',
          'ProgramArguments': ['/bin/sh', '-c', system_disable_script],
@@ -100,17 +109,19 @@ ota_binary.chmod(0o755)
 subprocess.run(['codesign', '--force', '--sign', '-', '--pagesize', args.page_size,
                 '--identifier', 'org.unixnu.liuqin.update', '--entitlements', entitlements, ota_binary], check=True)
 subprocess.run(['codesign', '--verify', '--strict', ota_binary], check=True)
-# 8 GB 内存与 GPU 减负（用户登录会话）：禁用无 ANE 支持的 Apple Intelligence/Siri、媒体/照片后台分析、
-# Spotlight 知识图谱及遥测代理；首次默认开启“降低透明度”以大幅降低 120 Hz 下 WindowServer 高斯模糊 GPU 负载
-# （通过 ~/.config/liuqin-8gb-tune-v1 标记保证用户日后在系统设置中手动改回时不会被覆盖，且不删除任何本机应用）。
+# 8 GB 内存与 GPU 减负（用户登录会话）：同时在 gui/$uid 与 user/$uid 双域禁用无 ANE 支持的 Apple Intelligence/Siri、
+# 媒体/照片后台分析、Spotlight 知识图谱及遥测代理（修复 Background 会话类型代理仅禁 gui 域不生效的问题）；
+# 首次默认开启“降低透明度”以大幅降低 120 Hz 下 WindowServer 高斯模糊 GPU 负载（仅在 v1 标记不存在时写入，避免覆盖用户手动修改）。
 user_disabled_agents = (
     'com.apple.Siri.agent',
     'com.apple.assistantd',
     'com.apple.assistant_service',
+    'com.apple.assistant_cdmd',
     'com.apple.intelligenceplatformd',
     'com.apple.intelligencetasksd',
     'com.apple.intelligenceflowd',
     'com.apple.intelligencecontextd',
+    'com.apple.intelligentroutingd',
     'com.apple.visualintelligenced',
     'com.apple.callintelligenced',
     'com.apple.siriinferenced',
@@ -148,17 +159,26 @@ user_disabled_agents = (
 user_agents_list = ' '.join(user_disabled_agents)
 user_tune_script = (
     'uid=$(/usr/bin/id -u); '
-    'marker="$HOME/.config/liuqin-8gb-tune-v1"; '
+    'marker_v1="$HOME/.config/liuqin-8gb-tune-v1"; '
+    'marker="$HOME/.config/liuqin-8gb-tune-v2"; '
     f'for svc in {user_agents_list}; do '
     '/bin/launchctl disable "gui/$uid/$svc" >/dev/null 2>&1 || true; '
-    'if [ ! -f "$marker" ]; then /bin/launchctl bootout "gui/$uid/$svc" >/dev/null 2>&1 || true; fi; '
-    'done; '
+    '/bin/launchctl disable "user/$uid/$svc" >/dev/null 2>&1 || true; '
     'if [ ! -f "$marker" ]; then '
+    '/bin/launchctl bootout "gui/$uid/$svc" >/dev/null 2>&1 || true; '
+    '/bin/launchctl bootout "user/$uid/$svc" >/dev/null 2>&1 || true; '
+    'fi; '
+    'done; '
+    'if [ ! -f "$marker_v1" ]; then '
     '/bin/mkdir -p "$HOME/.config"; '
     '/usr/bin/defaults write com.apple.universalaccess reduceTransparency -bool true >/dev/null 2>&1 || true; '
     '/usr/bin/defaults write com.apple.assistant.support "Assistant Enabled" -bool false >/dev/null 2>&1 || true; '
     '/usr/bin/defaults write com.apple.Siri StatusMenuVisible -bool false >/dev/null 2>&1 || true; '
     '/usr/bin/defaults write com.apple.Siri UserHasDeclinedEnable -bool true >/dev/null 2>&1 || true; '
+    '/usr/bin/touch "$marker_v1" >/dev/null 2>&1 || true; '
+    'fi; '
+    'if [ ! -f "$marker" ]; then '
+    '/bin/mkdir -p "$HOME/.config"; '
     '/usr/bin/touch "$marker" >/dev/null 2>&1 || true; '
     'fi'
 )

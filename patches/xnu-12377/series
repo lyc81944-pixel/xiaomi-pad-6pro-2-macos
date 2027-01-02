@@ -48,3 +48,7 @@ liuqin-macos-outside-probe.patch
 liuqin-macos-necp-signing-identifier.patch
 liuqin-macos-boot-screen.patch
 liuqin-macos-vmm-hide-expand.patch
+liuqin-cpu-topology.patch
+liuqin-background-spill.patch
+liuqin-default-spill.patch
+liuqin-default-steal.patch

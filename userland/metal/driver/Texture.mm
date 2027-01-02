@@ -5,6 +5,7 @@
 #include "../SurfacePixels.h"
 
 #include <algorithm>
+#include <atomic>
 #include <os/lock.h>
 #include <vector>
 
@@ -264,6 +265,7 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
     return found;
 }
 
+- (const char *)layoutName { return _copied ? "copied" : _compressed ? "compressed" : _bytesPerRow ? "rows" : "tiled"; }
 - (bool)isMemoryless { return !_heap && _memory && _memory->_memoryless; }
 
 - (bool)bindAtOffset:(NSUInteger)offset {
@@ -387,6 +389,7 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
     _bytesPerRow = pixels.bytesPerRow;
     _bufferOffset = pixels.offset;
     _compressed = compressed;
+    if (static std::atomic_flag noted; compressed && !noted.test_and_set()) adreno::note("reads or draws compressed surfaces");
     if (char *contents = static_cast<char *>(surface->_allocation.contents); contents && !compressed) _rows = contents + pixels.offset;
     if (drawn) return [self showColorsOf:*coded alpha:alpha] ? self : nil;
     if (coded) {
@@ -718,6 +721,10 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
 - (NSUInteger)rotation { return 0; }
 - (NSUInteger)sparseSurfaceDefaultValue { return 0; }
 - (MTLTextureSparseTier)sparseTextureTier { return MTLTextureSparseTierNone; }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+- (float)minLOD { return 0.0f; }
+#pragma clang diagnostic pop
 - (BOOL)isSparse { return NO; }
 - (NSUInteger)firstMipmapInTail { return 0; }          // as for every texture that is not sparse
 - (NSUInteger)tailSizeInBytes { return 0; }

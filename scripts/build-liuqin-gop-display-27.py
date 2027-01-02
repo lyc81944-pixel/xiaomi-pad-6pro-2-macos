@@ -736,7 +736,7 @@ board_dir = OUT / 'board'
 board_dir.mkdir(exist_ok=True)
 KITS = ROOT / 'kits/sheng'
 board_objects = []
-for stem in ('CpuFreqProbe', 'ThermalProbe', 'BacklightProbe', 'DisplayTimingProbe', 'LiuqinDisplayStandby',
+for stem in ('CpuFreqProbe', 'MemorySpeed', 'ThermalProbe', 'BacklightProbe', 'DisplayTimingProbe', 'LiuqinDisplayStandby',
              'BoardClock', 'AdspProbe', 'BatteryProbe', 'AudioProbe',
              'LiuqinKeyboard') + (('LiuqinSleep',) if MACOS else ()):
     compile_cpp(KITS / (stem + '.cpp'), board_dir / (stem + '.o'))
@@ -1132,6 +1132,9 @@ sources = [
     hid_abi_path,
     hid_probe,
     KITS / 'CpuFreqProbe.cpp',
+    KITS / 'CpuLevelPolicy.h',
+    KITS / 'MemorySpeed.cpp',
+    KITS / 'MemoryVote.h',
     KITS / 'BacklightProbe.cpp',
     KITS / 'DisplayTimingProbe.cpp',
     KITS / 'LiuqinDisplayStandby.cpp',

@@ -38,12 +38,18 @@
 // limit costs. macOS runs 56 to 61, 10 s rows at 95 % busy or more: the mean vote was 98.8 to 100 % of the highest level in all 146,
 // while the hardware ran d1 under 80 % of its vote in 15 to 36 % of those windows (as low as 1171 MHz of 2803), d2 in 2 to 13 %
 // and d0 in none. The limit grows with the time all clusters stay loaded (run56 d1: 3 % of the windows at 50 s, 60 % at 200 s).
+// kern.sched_profile (boot argument sched-profile) chooses the rules while the system runs, so that both can be compared in one start:
+//   0  the governor above, as it was up to 0.4.10; the frame floor never worked there: it counts the submissions of the m2v driver's
+//      accelerator, and TurnipMetal's go through drivers/LiuqinGpu
+//   1  the rules of CpuLevelPolicy.h, the L3 that follows the cores, and the GPU's work heard of at once (liuqin_gpu_work)
+//   2  as 1, and core 7 kept for the threads that hand the GPU its work (sheng-edge-prime-cpu.patch), which nothing told the scheduler of
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <pexpert/pexpert.h>
 #include <kern/thread.h>
 #include <mach/mach_time.h>
+#include "CpuLevelPolicy.h"
 #include "HeatLimit.h"
 
 extern "C" volatile int32_t native_backlight_stats[8] __attribute__((weak_import));
@@ -72,13 +78,23 @@ struct native_cpufreq_rec {uint64_t abs; uint16_t vote_mhz[3], state_mhz[3], bus
 struct native_cpufreq_rec *native_cpufreq_ring;
 volatile uint32_t native_cpufreq_count;
 extern volatile uint32_t native_adreno_method_stats[20][4] __attribute__((weak_import));
-extern volatile uint64_t native_liuqin_gpu_submits __attribute__((weak_import));
-extern volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
 extern volatile uint32_t native_keyboard_input_count __attribute__((weak_import));   // LiuqinKeyboard.cpp
 extern volatile uint32_t native_heat_limit_pm[4] __attribute__((weak_import));   // ThermalProbe.cpp
 uint64_t sheng_cpu_idle_mach(int cpu);
 void sheng_wifi_awdl_panel_power(int on) __attribute__((weak_import));   // WifiAwdl.cpp
+extern volatile uint32_t sheng_power_mode __attribute__((weak_import));   // ThermalProbe.cpp: 1 is Low Power Mode
+void sheng_ext_display_stats(uint32_t out[12]) __attribute__((weak_import));   // ShengExternalDisplay.cpp
+void sheng_sched_note_gpu_client_thread(void) __attribute__((weak_import));   // sheng-edge-prime-cpu.patch
+void liuqin_gpu_work(void);
+extern uint32_t liuqin_gpu_asleep __attribute__((weak_import));   // PongAdrenoPlatform.cpp: its governor rests
+void liuqin_gpu_client_submitted(void);
+int liuqin_sched_profile(int set, int value);
+size_t sheng_cpufreq_snapshot_text(char *out, size_t cap);
+// The rules in use, and the jobs the GPU got so far (drivers/LiuqinGpu)
+volatile int32_t liuqin_sched_rules;
+volatile uint32_t liuqin_gpu_jobs;
+void liuqin_memory_speed(uint32_t busyPm, int touched, int screenOff, uint64_t ns);   // MemorySpeed.cpp
 }
 static_assert(sizeof(native_cpufreq_rec) == 32, "cpufreq record");
 enum {kCpuFreqRing = 32768};   // BootDiagExport.c CpuFreqRing
@@ -91,6 +107,7 @@ constexpr uint64_t kL3Base = 0x17d90000;
 constexpr uint64_t kWindowSize = 0x1000;
 constexpr uint32_t kRegEnable = 0x0, kRegDomainState = 0x20, kRegDcvsCtrl = 0xb0, kRegFreqLut = 0x100, kRegPerfState = 0x320;
 constexpr uint32_t kRegL3Vote = 0x90;
+constexpr uint32_t kRegVoltLut = 0x200;   // qcom-cpufreq-hw's reg_volt_lut of the EPSS: millivolts in bits 11:0
 constexpr unsigned kLutEntries = 40;
 constexpr uint32_t kXoKHz = 19200;        // bi_tcxo_div2
 constexpr uint32_t kGpllHalfKHz = 300000; // GPLL0 600 MHz / CLK_HW_DIV 2
@@ -106,9 +123,9 @@ Window gDomain[3], gL3;
 unsigned gMode;
 uint32_t gCapKHz;
 IOLock *gLock;
-int gL3HighLevel = -1, gL3LowLevel = -1;
-uint32_t gL3HighKHz, gL3LowKHz;
 volatile uint32_t gCpuSleeping;
+unsigned gCur[3];
+bool gReady[3];
 
 uint32_t rd32(uintptr_t base, uint32_t reg) {
     uint32_t v;
@@ -140,20 +157,6 @@ int pickLevel(uintptr_t va, bool turboMatters, uint32_t *khzOut, unsigned *rowsO
     return best;
 }
 
-// 扫描 LUT 选出最低频档位（供熄屏/系统睡眠降频省电使用）。
-int pickLowLevel(uintptr_t va, uint32_t *khzOut) {
-    int best = -1; uint32_t bestKHz = UINT32_MAX, prev = 0;
-    for (unsigned i = 0; i < kLutEntries; ++i) {
-        uint32_t row = rd32(va, kRegFreqLut + i * 4);
-        uint32_t khz = lutKHz(row);
-        if (i > 0 && khz == prev) break;
-        prev = khz;
-        if (khz > 0 && khz < bestKHz) {best = (int)i; bestKHz = khz;}
-    }
-    if (khzOut) *khzOut = best >= 0 ? bestKHz : 0;
-    return best;
-}
-
 bool mapWindow(Window &w, uint64_t base) {
     IODeviceMemory *memory = IODeviceMemory::withRange(base, kWindowSize);
     w.map = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
@@ -176,26 +179,13 @@ void voteDomain(unsigned d) {
     w.votedKHz = khz;
 }
 
-void setL3Low(bool low) {
-    if (!gL3.va || !(rd32(gL3.va, kRegEnable) & 1)) return;
-    const int level = low ? gL3LowLevel : gL3HighLevel;
-    const uint32_t khz = low ? gL3LowKHz : gL3HighKHz;
-    if (level < 0 || gL3.voted == level) return;
+void voteL3() {
+    uint32_t khz = 0;
+    int level = pickLevel(gL3.va, false, &khz, nullptr);
+    if (level < 0) return;
     wr32(gL3.va, kRegL3Vote, (uint32_t)level);
     gL3.voted = level;
     gL3.votedKHz = khz;
-}
-
-void voteL3() {
-    uint32_t highKHz = 0, lowKHz = 0;
-    int highLevel = pickLevel(gL3.va, false, &highKHz, nullptr);
-    if (highLevel < 0) return;
-    int lowLevel = pickLowLevel(gL3.va, &lowKHz);
-    gL3HighLevel = highLevel;
-    gL3HighKHz = highKHz;
-    gL3LowLevel = lowLevel >= 0 ? lowLevel : highLevel;
-    gL3LowKHz = lowLevel >= 0 ? lowKHz : highKHz;
-    setL3Low(__atomic_load_n(&gCpuSleeping, __ATOMIC_ACQUIRE) != 0);
 }
 
 void refreshRow() {
@@ -228,6 +218,13 @@ struct Levels {
     uint32_t khz[kLutEntries];
 };
 Levels gLevels[3];
+lq_cpu_table gTable[3];         // the same levels with their voltages, by which CpuLevelPolicy.h judges them
+uint32_t gVoltsGood;            // bit d: domain d's voltages were believed
+Levels gL3Levels;
+unsigned gL3At;
+uint32_t gL3Mean, gLooks;       // over the last 10 s: the L3's mean MHz, and how often the governor looked
+uint32_t gLastBusy[3], gWaitMs = 16;
+uint32_t gAsleep;               // the governor waits longer than a window: the GPU's next job wakes it
 uint32_t gFloorKHz;
 unsigned gBoostMs, gFrameMs, gFramePct;
 
@@ -249,6 +246,46 @@ void buildLevels(unsigned d) {
     while (first + 1 < l.count && l.khz[first] < gFloorKHz) ++first;
     for (unsigned i = first; i < l.count; ++i) {l.khz[i - first] = l.khz[i]; l.index[i - first] = l.index[i];}
     l.count -= first;
+    lq_cpu_table &t = gTable[d];
+    t.count = l.count;
+    for (unsigned i = 0; i < l.count; ++i) {
+        t.khz[i] = l.khz[i];
+        t.mv[i] = rd32(gDomain[d].va, kRegVoltLut + l.index[i] * 4) & 0xfff;
+    }
+    if (lq_cpu_table_finish(&t)) gVoltsGood |= 1u << d;
+}
+
+// The L3's levels in ascending order; false while it is not to be touched.
+bool buildL3() {
+    if (!gL3.va || !(rd32(gL3.va, kRegEnable) & 1)) return false;
+    Levels &l = gL3Levels;
+    l.count = 0;
+    for (unsigned i = 0; i < kLutEntries; ++i) {
+        const uint32_t khz = lutKHz(rd32(gL3.va, kRegFreqLut + i * 4));
+        if (l.count && khz <= l.khz[l.count - 1]) break;
+        if (gCapKHz && khz > gCapKHz) break;
+        l.khz[l.count] = khz; l.index[l.count++] = (uint8_t)i;
+    }
+    if (l.count < 2) return false;
+    gL3At = l.count - 1;
+    return true;
+}
+
+void setL3(unsigned at) {
+    if (at == gL3At) return;
+    wr32(gL3.va, kRegL3Vote, gL3Levels.index[at]);
+    gL3At = at;
+    gL3.voted = gL3Levels.index[at];
+    gL3.votedKHz = gL3Levels.khz[at];
+}
+
+// One look at the cores later: the GPU's first job ends a wait that is longer than a window.
+void waitWindow(unsigned ms, uint32_t jobsSeen) {
+    __atomic_store_n(&gAsleep, 1u, __ATOMIC_SEQ_CST);
+    assert_wait_timeout((event_t)&gAsleep, THREAD_UNINT, ms, NSEC_PER_MSEC);
+    if (__atomic_load_n(&liuqin_gpu_jobs, __ATOMIC_SEQ_CST) != jobsSeen) thread_wakeup((event_t)&gAsleep);   // it came before the wait
+    thread_block(THREAD_CONTINUE_NULL);
+    __atomic_store_n(&gAsleep, 0u, __ATOMIC_SEQ_CST);
 }
 
 void setLevel(unsigned d, unsigned at) {
@@ -266,39 +303,42 @@ uint32_t userInputs() {
     return (&native_hid_input_events ? native_hid_input_events[6] : 0) + (&native_keyboard_input_count ? native_keyboard_input_count : 0);
 }
 
-// 综合 TurnipMetal 提交、帧交换计数与 m2v 计数，避免 liuqin TurnipMetal 路径下 framing 失效。
-uint64_t frameActivity() {
-    const uint64_t turnip = &native_liuqin_gpu_submits ? __atomic_load_n(&native_liuqin_gpu_submits, __ATOMIC_RELAXED) : 0;
-    const uint64_t swaps = &native_legacy_swapstat ? native_legacy_swapstat[0] : 0;
-    const uint64_t m2v = &native_adreno_method_stats ? native_adreno_method_stats[5][0] : 0;
-    return turnip + swaps + m2v;
+// The frames the external display was given.
+uint32_t externalFrames() {
+    uint32_t stats[12] = {};
+    if (&sheng_ext_display_stats) sheng_ext_display_stats(stats);
+    return stats[8];
 }
 
-unsigned gCur[3];
-bool gReady[3];
-
 void governorThread(void *, wait_result_t) {
-    /* 亮屏 8 ms 对齐 120 Hz 帧周期；降频延迟 8 窗口（64 ms），P 核静默回落 24 窗口（192 ms） */
-    constexpr unsigned kDownWindows = 8;
-    constexpr unsigned kQuietWindows = 24;
-    constexpr uint32_t kBrightEFloorKHz = 600000;
     uint64_t lastIdle[kCpus] = {}, lastT = mach_absolute_time();
     for (unsigned c = 0; c < kCpus; ++c) lastIdle[c] = sheng_cpu_idle_mach((int)c);
+    for (unsigned d = 0; d < 3; ++d) {gCur[d] = 0; gReady[d] = false;}
     unsigned down[3] = {}, quiet[3] = {};
-    uint64_t boostAbs = 0, boostEnd = 0, wakeBoostAbs = 0;
+    uint64_t boostAbs = 0, boostEnd = 0;
     nanoseconds_to_absolutetime((uint64_t)gBoostMs * 1000000, &boostAbs);
-    nanoseconds_to_absolutetime(250000000ull, &wakeBoostAbs);
     uint32_t touches = userInputs();
     uint64_t frameAbs = 0, frameEnd = 0;
     nanoseconds_to_absolutetime((uint64_t)gFrameMs * 1000000, &frameAbs);
-    uint64_t submits = frameActivity();
-    uint32_t recent = 0;
-    bool wasFraming = false;
+    uint32_t submits = &native_adreno_method_stats ? native_adreno_method_stats[5][0] : 0, recent = 0;
     uint64_t winNs = 0, khzNs[3] = {}, busyNs[3] = {};
+    uint64_t l3Ns = 0;
+    uint32_t looks = 0;
     uint32_t changes[3] = {};
     uint32_t full[3] = {}, late[3] = {};
     uint64_t fullVote[3] = {}, fullState[3] = {};   // sums of MHz over the windows counted in full
     bool wasOff = false;
+    // The rules of CpuLevelPolicy.h
+    lq_cpu_group group[3] = {};
+    lq_l3 l3 = {};
+    lq_calm calm = {};
+    uint32_t jobs = liuqin_gpu_jobs, touchesNew = touches;
+    uint32_t external = externalFrames(), externalRecent = 0;    // a bit for each of the last windows, set when it got one
+    uint64_t inputEnd = 0, gestureEnd = 0, inputAbs = 0, gestureAbs = 0;
+    nanoseconds_to_absolutetime((uint64_t)LQ_CPU_INPUT_MS * 1000000, &inputAbs);
+    nanoseconds_to_absolutetime((uint64_t)LQ_CPU_GESTURE_MS * 1000000, &gestureAbs);
+    bool l3Ready = gL3Levels.count != 0;
+    int rulesBefore = -1;
     for (;;) {
         const bool screenOff = (&native_backlight_stats && native_backlight_stats[0] >= 4 && native_backlight_stats[2] == 0);
         const bool sleeping = __atomic_load_n(&gCpuSleeping, __ATOMIC_ACQUIRE) != 0;
@@ -307,8 +347,22 @@ void governorThread(void *, wait_result_t) {
             wasOff = screenOff;
             if (sheng_wifi_awdl_panel_power) sheng_wifi_awdl_panel_power(!screenOff);
         }
-        /* 熄屏/睡眠时将轮询周期拉长至 250 ms，大幅降低待机期间的定时唤醒 */
-        IOSleep(lowPower ? 250 : 8);
+        const int rules = __atomic_load_n(&liuqin_sched_rules, __ATOMIC_RELAXED);
+        if (rules != rulesBefore) {
+            for (unsigned d = 0; d < 3; ++d) {group[d] = {}; down[d] = 0; quiet[d] = 0;}
+            l3 = {}; calm = {}; gWaitMs = 16;
+            jobs = liuqin_gpu_jobs; touches = touchesNew = userInputs();
+            submits = rules ? jobs : &native_adreno_method_stats ? native_adreno_method_stats[5][0] : 0;
+            recent = 0; frameEnd = boostEnd = inputEnd = gestureEnd = 0;
+            if (!rules && l3Ready) {IOLockLock(gLock); setL3(gL3Levels.count - 1); IOLockUnlock(gLock);}   // the highest at all times, as before
+            rulesBefore = rules;
+        }
+        const bool rested = rules && !lowPower && gWaitMs > 16;
+        const uint32_t jobsBefore = jobs;
+        if (sleeping) IOSleep(250);
+        else if (rested) waitWindow(gWaitMs, jobs);
+        else IOSleep(screenOff ? 64 : 16);
+        jobs = liuqin_gpu_jobs;
         const uint64_t t = mach_absolute_time(), dt = t - lastT;
         lastT = t;
         if (!dt) continue;
@@ -317,42 +371,51 @@ void governorThread(void *, wait_result_t) {
             if (t >= boostEnd) native_cpufreq_boosts = native_cpufreq_boosts + 1;
             boostEnd = t + boostAbs;
         }
-        if (!lowPower && frameAbs) {
-            const uint64_t now = frameActivity();
-            const bool activeFrame = now != submits;
-            recent = ((recent << 1) | (activeFrame ? 1u : 0u)) & 15u;
+        if (!lowPower && rules && userInputs() != touchesNew) {
+            touchesNew = userInputs();
+            if (t >= gestureEnd) inputEnd = t + inputAbs;
+            gestureEnd = t + gestureAbs;
+        }
+        if (!lowPower && frameAbs && (rules || &native_adreno_method_stats)) {
+            const uint32_t now = rules ? jobs : native_adreno_method_stats[5][0];
+            recent = ((recent << 1) | (now != submits)) & 15;
             submits = now;
-            if (__builtin_popcount(recent) >= 2) {
-                if (t >= frameEnd) {
-                    native_cpufreq_frame[0] = native_cpufreq_frame[0] + 1;
-                    /* 画面由静转连续动画（含蓝牙/USB 键鼠触发的窗口切换与应用启动）：给予 250 ms 短时全核提频 */
-                    if (!wasFraming && t >= boostEnd) boostEnd = t + wakeBoostAbs;
-                }
+            if (__builtin_popcount(recent) >= 2 || (rested && jobs != jobsBefore)) {   // the first job after a rest starts a frame
+                if (t >= frameEnd) native_cpufreq_frame[0] = native_cpufreq_frame[0] + 1;
                 frameEnd = t + frameAbs;
             }
         }
         const bool framing = !lowPower && (t < frameEnd);
-        wasFraming = framing;
         if (framing) native_cpufreq_frame[1] = native_cpufreq_frame[1] + 1;
         const bool boost = !lowPower && (t < boostEnd);
         uint64_t busy[3] = {};   // per mille of the busiest CPU
+        uint32_t busyAll = 0;    // of all of them together
         for (unsigned c = 0; c < kCpus; ++c) {
             const uint64_t idle = sheng_cpu_idle_mach((int)c), di = idle - lastIdle[c];
             lastIdle[c] = idle;
             const uint64_t b = di >= dt ? 0 : (dt - di) * 1000 / dt;
             const int d = kCpuDomain[c];
+            busyAll += (uint32_t)b;
             if (b > busy[d]) busy[d] = b;
         }
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(dt, &ns);
         winNs += ns;
+        ++looks;
+        liuqin_memory_speed(busyAll, boost, lowPower, ns);
         native_cpufreq_rec rec = {};
         rec.abs = t;
         rec.flags = (boost ? 1 : 0) | (framing ? 2 : 0);
+        const uint32_t externalNow = externalFrames();
+        externalRecent = ((externalRecent << 1) | (externalNow != external)) & 0xff;
+        external = externalNow;
+        const lq_cpu_scene scene = {t < inputEnd, framing || (!lowPower && t < gestureEnd), lowPower,
+                                    !lowPower && !(&sheng_power_mode && sheng_power_mode == 1) && __builtin_popcount(externalRecent) >= 4};
+        uint32_t ratio[3] = {}, busy32[3] = {(uint32_t)busy[0], (uint32_t)busy[1], (uint32_t)busy[2]};
+        uint32_t busiest = 0;   // work of the busiest core, per mille of what its group can do at its highest clock
         IOLockLock(gLock);
-        /* 熄屏或系统睡眠时将 EPSS L3 缓存降至最低档，亮屏立即恢复最高档 */
-        if (gL3.va && gL3HighLevel >= 0) setL3Low(lowPower);
         for (unsigned d = 0; d < 3; ++d) {
+            gLastBusy[d] = busy32[d];
             Window &w = gDomain[d];
             if (!w.va || !(rd32(w.va, kRegEnable) & 1)) continue;
             Levels &l = gLevels[d];
@@ -365,14 +428,14 @@ void governorThread(void *, wait_result_t) {
                 native_cpufreq_max[d] = l.khz[l.count - 1] / 1000;
                 gReady[d] = true;
             }
+            const uint32_t ranKHz = l.khz[gCur[d]];
             unsigned want = l.count - 1;
             if (sleeping) {
                 want = 0;
-                down[d] = kDownWindows;
+                down[d] = 4;
             } else {
-                /* 80% 忙立即冲顶，schedutil 裕量 1.35x 加快应用启动与窗口切换爬坡 */
-                if (busy[d] < 800) {
-                    const uint64_t need = l.khz[gCur[d]] * busy[d] * 135 / 100000;
+                if (busy[d] < 900) {
+                    const uint64_t need = l.khz[gCur[d]] * busy[d] * 125 / 100000;
                     want = 0;
                     while (want + 1 < l.count && l.khz[want] < need) ++want;
                 }
@@ -391,36 +454,35 @@ void governorThread(void *, wait_result_t) {
                         fullState[d] += stateKHz / 1000;
                     }
                 }
-                if (framing)
+                if (rules) want = lq_cpu_level_next(&group[d], &gTable[d], d, gCur[d], busy32[d], &scene);
+                else if (framing)
                     while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[l.count - 1] * gFramePct) ++want;
-                if (d == 0) {
-                    /* 拯救亮屏下长期趴在 288 MHz 的 A510 小核（WindowServer / backboardd 常用核心） */
-                    if (!screenOff) {
-                        if (boost) want = l.count - 1;
-                        else while (want + 1 < l.count && l.khz[want] < kBrightEFloorKHz) ++want;
-                    }
-                } else {
+                if (!rules && d > 0) {
                     quiet[d] = busy[d] < 100 ? quiet[d] + 1 : 0;
                     if (screenOff) {
                         const unsigned cap = l.count > 3 ? l.count / 3 : 0;
                         if (want > cap) want = cap;
                     } else if (boost) want = l.count - 1;
-                    else if (quiet[d] < kQuietWindows)
+                    else if (quiet[d] < 12)
                         while (want + 1 < l.count && l.khz[want] * 2 < l.khz[l.count - 1]) ++want;
                 }
                 if (&native_heat_limit_pm) {
                     const unsigned top = heat_limit_top(l.khz, 0, l.count - 1, native_heat_limit_pm[d]);
                     if (want > top) want = top;
-                    if (gCur[d] > top) down[d] = kDownWindows;   // at once
+                    if (gCur[d] > top) down[d] = 4;   // at once
                 }
             }
             if (want > gCur[d]) {
                 gCur[d] = want; down[d] = 0; setLevel(d, want); ++changes[d];
             } else if (want < gCur[d]) {
-                if (++down[d] >= kDownWindows) {gCur[d] = want; down[d] = 0; setLevel(d, want); ++changes[d];}
+                // CpuLevelPolicy.h has looked at four windows already.
+                if (rules || sleeping || ++down[d] >= 4) {gCur[d] = want; down[d] = 0; setLevel(d, want); ++changes[d];}
             } else {
                 down[d] = 0;
             }
+            const uint32_t work = (uint32_t)(busy[d] * ranKHz / l.khz[l.count - 1]);
+            if (work > busiest) busiest = work;
+            ratio[d] = (uint32_t)((uint64_t)l.khz[gCur[d]] * 1000 / l.khz[l.count - 1]);
             khzNs[d] += (uint64_t)l.khz[gCur[d]] / 1000 * ns;
             native_cpufreq_sum[d] = native_cpufreq_sum[d] + (uint64_t)l.khz[gCur[d]] / 1000 * ns;
             busyNs[d] += busy[d] * ns / 10;
@@ -428,6 +490,15 @@ void governorThread(void *, wait_result_t) {
             rec.state_mhz[d] = (uint16_t)((rd32(w.va, kRegDomainState) & 0xff) * kXoKHz / 1000);
             rec.busy_pm[d] = (uint16_t)busy[d];
         }
+        if (sleeping) {
+            if (!l3Ready) l3Ready = gL3.voted >= 0 && buildL3();
+            if (l3Ready) setL3(0);
+        } else if (rules) {
+            if (!l3Ready) l3Ready = gL3.voted >= 0 && buildL3();   // after sheng_cpufreq_poll's vote for the highest, where it starts
+            if (l3Ready) setL3(lq_l3_next(&l3, gL3Levels.khz, gL3Levels.count, gL3At, ratio, busy32, &scene));
+        }
+        if (l3Ready) l3Ns += (uint64_t)gL3Levels.khz[gL3At] / 1000 * ns;
+        gWaitMs = rules ? lq_cpu_wait_ms(&calm, busiest, (uint32_t)(ns / 1000000), &scene) : 16;
         IOLockUnlock(gLock);
         __atomic_store_n(&native_cpufreq_sum_ns, native_cpufreq_sum_ns + ns, __ATOMIC_RELEASE);
         if (native_cpufreq_rec *ring = native_cpufreq_ring) {
@@ -435,6 +506,8 @@ void governorThread(void *, wait_result_t) {
             ring[n & (kCpuFreqRing - 1)] = rec;
         }
         if (winNs >= 10000000000ull) {
+            gL3Mean = (uint32_t)(l3Ns / winNs); gLooks = looks;
+            l3Ns = 0; looks = 0;
             for (unsigned d = 0; d < 3; ++d) {
                 native_cpufreq_gov[d * 3] = changes[d];
                 native_cpufreq_gov[d * 3 + 1] = (uint32_t)(khzNs[d] / winNs);
@@ -457,31 +530,69 @@ extern "C" void sheng_cpufreq_sleep(int sleeping) {
     if (!gMode || !gLock) return;
     IOLockLock(gLock);
     if (sleeping) {
-        if (gL3.va && gL3HighLevel >= 0) setL3Low(true);
+        if (gL3.va && gL3Levels.count > 0) setL3(0);
         for (unsigned d = 0; d < 3; ++d) {
             Window &w = gDomain[d];
             if (!w.va || !(rd32(w.va, kRegEnable) & 1)) continue;
             if (gReady[d] && gLevels[d].count > 0) {
                 gCur[d] = 0;
                 setLevel(d, 0);
-            } else {
-                uint32_t lowKHz = 0;
-                const int low = pickLowLevel(w.va, &lowKHz);
-                if (low >= 0) {
-                    wr32(w.va, kRegPerfState, (uint32_t)low);
-                    if (rd32(w.va, kRegDcvsCtrl) & 1)
-                        for (unsigned c = 1; c < kDomainCpus[d]; ++c) wr32(w.va, kRegPerfState + c * 4, (uint32_t)low);
-                    w.voted = low;
-                    w.votedKHz = lowKHz;
-                }
             }
         }
-    } else {
-        const bool screenOff = (&native_backlight_stats && native_backlight_stats[0] >= 4 && native_backlight_stats[2] == 0);
-        if (gL3.va && gL3HighLevel >= 0 && !screenOff) setL3Low(false);
     }
     refreshRow();
     IOLockUnlock(gLock);
+}
+
+// The GPU got jobs (LiuqinGpuStart.cpp, any thread): the sign that a frame is drawn. Both governors wait on it when they rest.
+extern "C" void liuqin_gpu_work(void) {
+    __atomic_fetch_add(&liuqin_gpu_jobs, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&gAsleep, __ATOMIC_SEQ_CST)) thread_wakeup((event_t)&gAsleep);
+    if (&liuqin_gpu_asleep && __atomic_load_n(&liuqin_gpu_asleep, __ATOMIC_SEQ_CST)) thread_wakeup((event_t)&liuqin_gpu_asleep);
+}
+
+// In a program's thread that has just handed the GPU a job; not WindowServer's.
+extern "C" void liuqin_gpu_client_submitted(void) {
+    if (__atomic_load_n(&liuqin_sched_rules, __ATOMIC_RELAXED) == 2 && &sheng_sched_note_gpu_client_thread) sheng_sched_note_gpu_client_thread();
+}
+
+// kern.sched_profile (BootDiagExport.c): the rules in use, or with set new ones; -1 no such value.
+extern "C" int liuqin_sched_profile(int set, int value) {
+    if (set) {
+        if (value < 0 || value > 2 || gMode < 4) return -1;
+        __atomic_store_n(&liuqin_sched_rules, value, __ATOMIC_RELAXED);
+    }
+    return liuqin_sched_rules;
+}
+
+// kern.unixnu_cpufreq: what the governor knows, and its levels with their voltages. Returns the length with the closing zero.
+extern "C" size_t sheng_cpufreq_snapshot_text(char *out, size_t cap) {
+    if (!cap) return 0;
+    out[0] = 0;
+    if (!gLock) return 1;
+    size_t n = 0;
+#define put(...) do {if (n < cap) {const int m = snprintf(out + n, cap - n, __VA_ARGS__); if (m > 0) n += (size_t)m;}} while (0)
+    IOLockLock(gLock);
+    put("profile=%d wait-ms=%u looks-10s=%u gpu-jobs=%u inputs=%u volts=0x%x\n", (int)liuqin_sched_rules, gWaitMs, gLooks, liuqin_gpu_jobs,
+        userInputs(), gVoltsGood);
+    for (unsigned d = 0; d < 3; ++d) {
+        const Window &w = gDomain[d];
+        const uint32_t state = w.va ? (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz / 1000 : 0;
+        put("d%u: vote=%u state=%u busy=%u mean-10s=%u busy-10s=%u%% changes-10s=%u ease=%u brisk=%u limit=%u\n", d, w.votedKHz / 1000, state,
+            gLastBusy[d], native_cpufreq_gov[d * 3 + 1], native_cpufreq_gov[d * 3 + 2], native_cpufreq_gov[d * 3],
+            gTable[d].count ? gTable[d].khz[gTable[d].ease] / 1000 : 0, gTable[d].count ? gTable[d].khz[gTable[d].brisk] / 1000 : 0,
+            &native_heat_limit_pm ? native_heat_limit_pm[d] : 1000);
+        put("d%u levels MHz/mV:", d);
+        for (unsigned i = 0; i < gTable[d].count; ++i) put(" %u/%u", gTable[d].khz[i] / 1000, gTable[d].mv[i]);
+        put("\n");
+    }
+    put("l3: vote=%u mean-10s=%u levels:", gL3.votedKHz / 1000, gL3Mean);
+    for (unsigned i = 0; i < gL3Levels.count; ++i) put(" %u", gL3Levels.khz[i] / 1000);
+    put("\n");
+    IOLockUnlock(gLock);
+#undef put
+    if (n >= cap) n = cap - 1;
+    return n + 1;
 }
 
 extern "C" void sheng_cpufreq_poll(void) {
@@ -499,7 +610,7 @@ extern "C" void sheng_cpufreq_poll(void) {
 }
 
 extern "C" void sheng_cpufreq_probe(void) {
-    unsigned mode = 0, capMHz = 0, minMHz = 0, boostMs = 1000, frameMs = 300, framePct = 70;
+    unsigned mode = 0, capMHz = 0, minMHz = 0, boostMs = 1000, frameMs = 300, framePct = 60;
     PE_parse_boot_argn("cpufreq", &mode, sizeof(mode));
     PE_parse_boot_argn("cpufreq-cap", &capMHz, sizeof(capMHz));
     PE_parse_boot_argn("cpufreq-min", &minMHz, sizeof(minMHz));
@@ -519,6 +630,9 @@ extern "C" void sheng_cpufreq_probe(void) {
     PE_parse_boot_argn("cpufreq-l3", &l3Enable, sizeof(l3Enable));
     for (unsigned d = 0; d < 3; ++d) mapWindow(gDomain[d], kDomainBase[d]);
     if (mode >= 3 && l3Enable == 1) mapWindow(gL3, kL3Base);
+    int profile = 1;
+    PE_parse_boot_argn("sched-profile", &profile, sizeof(profile));
+    liuqin_sched_rules = mode >= 4 && profile >= 0 && profile <= 2 ? profile : 0;
     gMode = mode;
     sheng_cpufreq_poll();
     if (mode >= 4) {
