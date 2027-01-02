@@ -93,6 +93,7 @@ void sheng_battery_charge_limit_refresh(void) __attribute__((weak_import));
 void sheng_kb_backlight_apply(uint32_t level) __attribute__((weak_import));
 void sheng_led_refresh(void) __attribute__((weak_import));
 void sheng_led_probe(void) __attribute__((weak_import));
+void sheng_ext_display_stats(uint32_t out[12]) __attribute__((weak_import));
 
 // Pure policy validation and evaluation helpers (freestanding, no global state access).
 static inline bool sheng_power_mode_valid(uint32_t mode)

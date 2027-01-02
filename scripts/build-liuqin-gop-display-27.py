@@ -1165,6 +1165,7 @@ sources = [
     DEVICE / 'scripts/gen-liuqin-weak-defaults.py',
     KITS / 'BootLog.c',
     KITS / 'BootDiagExport.c',
+    KITS / 'ShengPowerPolicy.h',
     KITS / 'LiuqinOtaStage.h',
     KITS / 'AppleARMBacklight.cpp',
     KITS / 'UsbProbe.cpp',
