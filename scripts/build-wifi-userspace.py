@@ -65,11 +65,11 @@ job = {'Label': 'org.unixnu.wifi.supplicant',
                             '-c/private/var/ngpu/etc/wifi/wpa_supplicant.conf', '-q', '-s'],
        'RunAtLoad': True, 'KeepAlive': True, 'ThrottleInterval': 3, 'UserName': 'root', 'Umask': 0o77, 'ProcessType': 'Interactive'}
 (out / 'daemons/LaunchDaemons/org.unixnu.wifi.supplicant.plist').write_bytes(plistlib.dumps(job))
-# 禁用平板无对应硬件或高耗资源的系统级后台（prngseedd/mobileactivationd/modelcatalogd/遥测/Time Machine），
+# 禁用平板无对应硬件或高耗资源的系统级后台（prngseedd/modelcatalogd/遥测/Time Machine；
+# 保留 mobileactivationd 以确保系统设置 Apple ID / iCloud 设备校验正常收尾），
 # 并首次关闭全盘 Spotlight 索引（保留用户后续手动 sudo mdutil -a -i on 恢复的能力）。
 system_disabled_jobs = (
     'com.apple.prngseedd',
-    'com.apple.mobileactivationd',
     'com.apple.modelcatalogd',
     'com.apple.analyticsd',
     'com.apple.backupd',
@@ -79,6 +79,7 @@ system_disabled_jobs = (
 )
 system_disable_script = (
     '; '.join(f'/bin/launchctl disable system/{name} >/dev/null 2>&1 || true' for name in system_disabled_jobs)
+    + '; /bin/launchctl enable system/com.apple.mobileactivationd >/dev/null 2>&1 || true'
     + '; if [ ! -f /var/db/.liuqin-spotlight-off ]; then '
     + '/usr/bin/mdutil -a -i off >/dev/null 2>&1 || true; '
     + '/usr/bin/touch /var/db/.liuqin-spotlight-off >/dev/null 2>&1 || true; fi'

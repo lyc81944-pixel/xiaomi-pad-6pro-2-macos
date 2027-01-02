@@ -17,6 +17,8 @@
 #include <string.h>
 #include "LiuqinDisplayStandby.h"
 
+extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
+
 namespace {
 IOLock *gLock;
 IOMemoryMap *gMdpMap;
@@ -216,7 +218,8 @@ extern "C" void sheng_display_standby_probe(void) {
     gProbed = true;
     memset(&gDiag, 0, sizeof gDiag);
 
-    unsigned bootMode = 0;
+    unsigned bootMode = LQ_DISP_MODE_VIDEO_PAUSE;
+    gDiag.mode = bootMode;
     if (PE_parse_boot_argn("disp-standby", &bootMode, sizeof bootMode) && lq_disp_mode_valid(static_cast<int>(bootMode))) {
         gDiag.mode = bootMode;
     }
@@ -357,6 +360,12 @@ extern "C" void sheng_display_standby_sleep_quiesce(void) {
 
 extern "C" void sheng_display_standby_wait_awake(void) {
     if (__atomic_load_n(&gStateAtomic, __ATOMIC_ACQUIRE) == LQ_DISP_STATE_AWAKE) return;
+    const uint32_t sleeping = &sheng_system_sleeping
+        ? __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) : 0u;
+    if (!lq_disp_allow_frame_wake(sleeping)) {
+        __atomic_fetch_add(&gDiag.skipped_wakes, 1u, __ATOMIC_RELAXED);
+        return;
+    }
     if (!gLock) return;
     IOLockLock(gLock);
     wakeLocked();

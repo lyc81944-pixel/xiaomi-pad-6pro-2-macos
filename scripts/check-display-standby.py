@@ -73,7 +73,11 @@ int main(void) {
     check(lq_dsi_pack_dcs_short_u32(0u, LQ_MIPI_DCS_SET_DISPLAY_ON) == 0x80050029u, "DCS DISPLAY_ON");
     check(lq_dsi_pack_dcs_short_u32(2u, LQ_MIPI_DCS_SET_DISPLAY_OFF) == 0x80850028u, "DCS VC=2 encoding");
 
-    // 8. 诊断输出格式化与边界保护
+    // 8. 睡眠期晚到帧唤醒拦截决策
+    check(lq_disp_allow_frame_wake(0u) == 1, "frame wake allowed when awake");
+    check(lq_disp_allow_frame_wake(1u) == 0, "frame wake blocked while system is sleeping");
+
+    // 9. 诊断输出格式化与边界保护
     struct lq_disp_diag d;
     memset(&d, 0, sizeof d);
     d.mode = LQ_DISP_MODE_AUDIT;
@@ -84,12 +88,14 @@ int main(void) {
     d.mdp_ver = 0x80050000u;
     d.intf1_en = 1u; d.intf1_st = 1u;
     d.intf2_en = 1u; d.intf2_st = 1u;
+    d.skipped_wakes = 3u;
     d.dsi[0].ver = 0x20060000u; d.dsi[0].ctrl = 0x1F7u; d.dsi[0].clk_ctrl = 0x23Fu;
     d.dsi[1].ver = 0x20060000u; d.dsi[1].ctrl = 0x1F7u; d.dsi[1].clk_ctrl = 0x23Fu;
 
     char row[256];
     check(lq_disp_format_diag_row(&d, 0u, row, sizeof row) == 1, "row 0 formatted");
     check(strstr(row, "[disp standby] mode=1 st=0 hw=1 dma=1(0x81234000) mdp=0x80050000") != NULL, "row 0 content");
+    check(strstr(row, "skip=3 fail=0@0") != NULL, "row 0 skip counter");
     check(lq_disp_format_diag_row(&d, 1u, row, sizeof row) == 1, "row 1 formatted");
     check(strstr(row, "[disp dsi0] ver=0x20060000 ctrl=0x1f7") != NULL, "row 1 content");
     check(lq_disp_format_diag_row(&d, 2u, row, sizeof row) == 1, "row 2 formatted");
@@ -113,9 +119,10 @@ def main():
         'sheng_display_standby_sleep_quiesce',
         'sheng_display_standby_wait_awake',
         'sheng_display_standby_notify',
+        'lq_disp_allow_frame_wake',
     ):
         assert sym in cpp, f'missing symbol {sym} in LiuqinDisplayStandby.cpp'
-    assert 'unsigned bootMode = 0;' in cpp, 'default display standby mode must be 0'
+    assert 'unsigned bootMode = LQ_DISP_MODE_VIDEO_PAUSE;' in cpp, 'default display standby mode should be verified mode 2'
 
     with tempfile.TemporaryDirectory() as tmp:
         cc = os.environ.get('CC', 'cc')

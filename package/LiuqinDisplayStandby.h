@@ -146,6 +146,11 @@ static inline uint32_t lq_dsi_dma_ctrl_lp(uint32_t saved_dma_ctrl)
     return (saved_dma_ctrl & ~LQ_DSI_CMD_DMA_FROM_FB) | LQ_DSI_CMD_DMA_LOW_POWER;
 }
 
+static inline int lq_disp_allow_frame_wake(uint32_t system_sleeping)
+{
+    return system_sleeping == 0u ? 1 : 0;
+}
+
 struct lq_disp_dsi_snap {
     uint32_t ver, ctrl, status0, vid0, dma_ctrl, clk_ctrl, clk_st, intr;
 };
@@ -153,7 +158,7 @@ struct lq_disp_dsi_snap {
 struct lq_disp_diag {
     uint32_t mode, state, hw_ok, dma_ok;
     uint32_t mdp_ver, intf1_en, intf1_st, intf2_en, intf2_st;
-    uint32_t enters, exits, fails, last_fail_step;
+    uint32_t enters, exits, fails, last_fail_step, skipped_wakes;
     uint32_t dma_pa_lo;
     struct lq_disp_dsi_snap dsi[2];
 };
@@ -163,10 +168,10 @@ static inline int lq_disp_format_diag_row(const struct lq_disp_diag *d, unsigned
     if (!d || !buf || cap == 0u) return 0;
     if (idx == 0u) {
         snprintf(buf, cap,
-                 "[disp standby] mode=%u st=%u hw=%u dma=%u(0x%x) mdp=0x%x intf1=%u/%u intf2=%u/%u in=%u out=%u fail=%u@%u",
+                 "[disp standby] mode=%u st=%u hw=%u dma=%u(0x%x) mdp=0x%x intf1=%u/%u intf2=%u/%u in=%u out=%u skip=%u fail=%u@%u",
                  d->mode, d->state, d->hw_ok, d->dma_ok, d->dma_pa_lo, d->mdp_ver,
                  d->intf1_en, d->intf1_st, d->intf2_en, d->intf2_st,
-                 d->enters, d->exits, d->fails, d->last_fail_step);
+                 d->enters, d->exits, d->skipped_wakes, d->fails, d->last_fail_step);
         return 1;
     }
     if (idx == 1u || idx == 2u) {

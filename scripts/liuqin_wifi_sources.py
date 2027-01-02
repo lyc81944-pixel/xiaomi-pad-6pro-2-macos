@@ -12,7 +12,7 @@ SOURCES = {
     # v7.0.14 of the stable tree
     'linux': ('https://github.com/gregkh/linux.git', '458c6079fc1d41d564c37679c8ace02cd83ee817',
               ['drivers/net/wireless/ath', 'drivers/bus/mhi', 'include']),   # the rest is added by Ath12kWifi's fetch-sources.py
-    'Ath12kWifi': ('https://github.com/UniXNU/Ath12kWifi.git', 'aa9a1b024ffb5ca782fda6a4f43c23e32f5383af', None),
+    'Ath12kWifi': ('https://github.com/UniXNU/Ath12kWifi.git', '247804bdb864f8ac7c7f3f105ed00954ebaae171', None),
 }
 
 
