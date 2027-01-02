@@ -47,6 +47,9 @@ extern "C" void sheng_wifi_awdl_sleep_quiesce(void);   // WifiAwdl.cpp
 extern "C" void sheng_wifi_sleep_radio(int sleeping);   // WifiNet.cpp: waits up to 2 s for the radio to go off
 extern "C" void sheng_cpufreq_sleep(int sleeping) __attribute__((weak_import));   // CpuFreqProbe.cpp
 extern "C" void liuqin_gpu_sleep(int sleeping) __attribute__((weak_import));      // PongAdrenoPlatform.cpp
+extern "C" void sheng_battery_watch(void) __attribute__((weak_import));           // ShengBattery.cpp
+extern "C" void sheng_display_standby_sleep_quiesce(void) __attribute__((weak_import));  // LiuqinDisplayStandby.cpp
+extern "C" void sheng_display_standby_wait_awake(void) __attribute__((weak_import));     // LiuqinDisplayStandby.cpp
 extern "C" {
 // Read by BootLog.c and BootDiagExport.c: [0] stage (1 probing, 2 registered, negatives: the step that failed), [1] waits prepared,
 // [2] lid wakes, [3] power key wakes, [4] lid pin interrupts that woke nothing, [5] registration answer, [6] will sleep, [7] powered on.
@@ -163,9 +166,11 @@ IOReturn sleepWake(void *, void *, UInt32 message, IOService *, void *, vm_size_
         sheng_wifi_sleep_radio(1);
         if (liuqin_gpu_sleep) liuqin_gpu_sleep(1);
         if (sheng_cpufreq_sleep) sheng_cpufreq_sleep(1);
+        if (sheng_display_standby_sleep_quiesce) sheng_display_standby_sleep_quiesce();
         break;
     case kIOMessageSystemWillNotSleep:
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
+        if (sheng_display_standby_wait_awake) sheng_display_standby_wait_awake();
         if (sheng_cpufreq_sleep) sheng_cpufreq_sleep(0);
         if (liuqin_gpu_sleep) liuqin_gpu_sleep(0);
         sheng_wifi_sleep_radio(0);
@@ -175,11 +180,13 @@ IOReturn sleepWake(void *, void *, UInt32 message, IOService *, void *, vm_size_
         break;
     case kIOMessageSystemHasPoweredOn: {
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
+        if (sheng_display_standby_wait_awake) sheng_display_standby_wait_awake();
         if (sheng_cpufreq_sleep) sheng_cpufreq_sleep(0);
         if (liuqin_gpu_sleep) liuqin_gpu_sleep(0);
         sheng_wifi_sleep_radio(0);
         count(7);
-        __atomic_store_n(&gReadAfter, (static_cast<uint32_t>(native_battery_stats[6]) + 2) | 1u, __ATOMIC_RELEASE);
+        if (sheng_battery_watch) sheng_battery_watch();
+        __atomic_store_n(&gReadAfter, (static_cast<uint32_t>(native_battery_stats[6]) + 1) | 1u, __ATOMIC_RELEASE);
         const volatile struct armcpu_sleep_stats &st = armcpu_sleep_stats;
         if (st.entries == gEntries) {IOLog("liuqin sleep: ended before the processor slept\n"); break;}
         IOLog("liuqin sleep: awake, by %s after %u waits\n", sheng_sleep_woke_by(st.last_reason, gSource), st.entries - gEntries);

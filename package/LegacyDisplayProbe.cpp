@@ -530,6 +530,7 @@ extern "C" void liuqin_status_probe(void);
 extern void sheng_keyboard_probe(void);
 extern void sheng_backlight_probe(void);
 extern void sheng_dpu_probe(void);
+extern void sheng_display_standby_probe(void) __attribute__((weak_import));
 extern void sheng_board_clock_probe(void);
 extern void sheng_usb_probe(void);
 extern void sheng_adsp_probe(void);
@@ -675,6 +676,7 @@ void native_legacy_display_late_probe(void) {
     if (sheng_thermal_level_probe) sheng_thermal_level_probe();
     sheng_board_clock_probe();
     sheng_dpu_probe();
+    if (sheng_display_standby_probe) sheng_display_standby_probe();
     native_touch_probe();
     sheng_usb_probe();
     sheng_adsp_probe();

@@ -682,7 +682,7 @@ void irq(void *) {
  if(empty>=100000){dbi.w(MsiEnable,0);parf.w(0x22c,parf.r(0x22c)&~ParfMsi0);__atomic_store_n(&msiAttached,0u,__ATOMIC_RELEASE);}
  signalWorker();
 }
-#if !defined(XNU_TARGET_OS_OSX) || !XNU_TARGET_OS_OSX
+// The Wi-Fi address where a boot loader leaves it in the device tree and the system asks for it (MobileGestalt's WifiAddressData).
 void publishMacDT(const uint8_t m[6]) {
  if(auto chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane)) {
   chosen->setProperty("mac-address-wifi0",const_cast<uint8_t *>(m),6);
@@ -693,10 +693,12 @@ void publishMacDT(const uint8_t m[6]) {
   wlan->release();
  }
 }
-#endif
 void worker(void *,wait_result_t) {
  thread_set_thread_name(current_thread(), "liuqin-wifi");
-#if !defined(XNU_TARGET_OS_OSX) || !XNU_TARGET_OS_OSX
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+ // 将 en0 正在使用的 MAC 地址登记到 /chosen/mac-address-wifi0，供 MobileGestalt / InitializeAbsinthe / Apple ID / locationd 读取。
+ {uint8_t m[6];sheng_ethernet_radio_address(m);publishMacDT(m);}
+#else
  // Publish MAC into /chosen before wifid/MobileGestalt starts (matches UniXNU-sheng WifiProbe.cpp). It stays:
  // the radio's own address changes with every boot and would change the device identity derived from it.
  {static const uint8_t kEarlyMac[6]={0x00,0x03,0x7f,0x12,0xbe,0x80};publishMacDT(kEarlyMac);}

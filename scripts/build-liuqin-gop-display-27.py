@@ -736,7 +736,8 @@ board_dir = OUT / 'board'
 board_dir.mkdir(exist_ok=True)
 KITS = ROOT / 'kits/sheng'
 board_objects = []
-for stem in ('CpuFreqProbe', 'ThermalProbe', 'BacklightProbe', 'DisplayTimingProbe', 'BoardClock', 'AdspProbe', 'BatteryProbe', 'AudioProbe',
+for stem in ('CpuFreqProbe', 'ThermalProbe', 'BacklightProbe', 'DisplayTimingProbe', 'LiuqinDisplayStandby',
+             'BoardClock', 'AdspProbe', 'BatteryProbe', 'AudioProbe',
              'LiuqinKeyboard') + (('LiuqinSleep',) if MACOS else ()):
     compile_cpp(KITS / (stem + '.cpp'), board_dir / (stem + '.o'))
     board_objects.append(board_dir / (stem + '.o'))
@@ -1133,6 +1134,8 @@ sources = [
     KITS / 'CpuFreqProbe.cpp',
     KITS / 'BacklightProbe.cpp',
     KITS / 'DisplayTimingProbe.cpp',
+    KITS / 'LiuqinDisplayStandby.cpp',
+    KITS / 'LiuqinDisplayStandby.h',
     KITS / 'BoardClock.cpp',
     KITS / 'BoardClock.h',
     KITS / 'BootScreen.c', BOOT_SCREEN / 'BootScreen.h', BOOT_SCREEN / 'BootScreenArt.h',
